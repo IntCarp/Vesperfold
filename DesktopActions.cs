@@ -8,21 +8,24 @@ using Microsoft.Win32;
 using Forms = System.Windows.Forms;
 
 // Create and dispose on the WPF dispatcher thread. No input hooks, synthetic
-// events or logs. The only click state retained is the current desktop gesture.
-internal sealed class DesktopActions : IDisposable
+// events or logs. The open menu has priority over desktop gestures.
+internal sealed partial class DesktopActions : IDisposable
 {
     readonly Action onBlankDoubleClick, onSearch;
     readonly Dispatcher dispatcher = Dispatcher.CurrentDispatcher;
     readonly Gesture gesture = new Gesture();
     static readonly IntPtr Desktop = new IntPtr(-1);
-    bool disposed;
+    bool disposed, doubleClickRequested;
     Receiver receiver, mouse;
+    Action<int,int> menuReceiver;
+    int menuGeneration, routeChangedAt;
+    bool discardOlderInput;
     int generation, dx, dy;
     int hotkey;
     uint modifiers, key;
     Func<int,int,IntPtr> blankTarget;
     public string HotkeyError { get; private set; }
-    internal bool DoubleClickActive { get { return mouse != null; } }
+    internal bool DoubleClickActive { get { return doubleClickRequested && mouse != null; } }
     internal string DoubleClickError { get; private set; }
     internal Func<int,int,IntPtr> BlankTarget
     {
@@ -189,9 +192,36 @@ internal sealed class DesktopActions : IDisposable
     public bool EnableDoubleClick(bool enabled)
     {
         ResetGesture();
-        DoubleClickError=null;
         if (disposed) { DoubleClickError="Vesperfold 正在退出。"; return false; }
-        if (enabled==DoubleClickActive) return true;
+        string error;
+        bool success=SetMouse(enabled || menuReceiver!=null,out error);
+        doubleClickRequested=success && enabled;
+        DoubleClickError=error;
+        return success;
+    }
+
+    // One Raw Input recipient per mouse usage per process. Share it with
+    // the current menu without changing the user's double-click preference.
+    internal bool SetMenuReceiver(Action<int,int> receive)
+    {
+        if (disposed) return false;
+        ResetGesture();
+        unchecked { menuGeneration++; }
+        // A WPF preview click may dismiss the menu before its WM_INPUT is
+        // dequeued. Never send an earlier packet to the next consumer.
+        discardOlderInput=mouse!=null && (doubleClickRequested || receive!=null);
+        routeChangedAt=Environment.TickCount;
+        menuReceiver=null;
+        string error;
+        if (!SetMouse(doubleClickRequested || receive!=null,out error)) return false;
+        menuReceiver=receive;
+        return true;
+    }
+
+    bool SetMouse(bool enabled,out string error)
+    {
+        error=null;
+        if (enabled==(mouse!=null)) return true;
         // Keep the hotkey receiver independent. Destroying the mouse HWND on
         // disable also discards input queued for that registration.
         Receiver sink=mouse;
@@ -202,7 +232,7 @@ internal sealed class DesktopActions : IDisposable
             if (OtherMouseReceiver(sink.Handle))
             {
                 if (!enabled) return true;
-                DoubleClickError="本程序已有其他鼠标输入接收窗口，无法启用桌面双击。";
+                error="本程序已有其他鼠标输入接收窗口，无法启用桌面双击。";
                 return false;
             }
             var device=new RawDevice { Page=1, Usage=2, Flags=enabled?RIDEV_INPUTSINK:RIDEV_REMOVE,
@@ -213,7 +243,7 @@ internal sealed class DesktopActions : IDisposable
         }
         catch (Win32Exception e)
         {
-            DoubleClickError=(enabled?"无法启用":"无法注销")+"桌面双击。"+e.Message;
+            error=(enabled?"无法启用":"无法注销")+"桌面双击。"+e.Message;
             return false;
         }
         finally { if (sink!=null && mouse==null) sink.DestroyHandle(); }
@@ -225,6 +255,27 @@ internal sealed class DesktopActions : IDisposable
             || GetAsyncKeyState(91) < 0 || GetAsyncKeyState(92) < 0;
     }
 
+    bool BeforeRouteChange(int time)
+    {
+        if (!discardOlderInput) return false;
+        if (unchecked(time-routeChangedAt)<=0 && unchecked((uint)(Environment.TickCount-routeChangedAt))<=Int32.MaxValue) return true;
+        discardOlderInput=false;
+        return false;
+    }
+
+    const int MouseDowns=0x0001|0x0004|0x0010|0x0040|0x0100;
+    Action MenuPress(int flags,int time,uint xy)
+    {
+        if (menuReceiver==null || (flags&MouseDowns)==0 || BeforeRouteChange(time)) return null;
+        int version=menuGeneration;
+        int x=unchecked((short)xy), y=unchecked((short)(xy>>16));
+        // Queue the dismissal after DefWindowProc has finished with WM_INPUT.
+        // Replacing the menu invalidates even a callback with the same delegate.
+        return delegate {
+            if (!disposed && menuGeneration==version && menuReceiver!=null) menuReceiver(x,y);
+        };
+    }
+
     void Observe(IntPtr data)
     {
         MousePacket packet;
@@ -232,6 +283,14 @@ internal sealed class DesktopActions : IDisposable
         if (GetRawInputData(data,RID_INPUT,out packet,ref bytes,HeaderSize)!=PacketSize ||
             packet.Header.Type!=0 || packet.Header.Size!=PacketSize) { gesture.Clear(); return; }
         int buttons=packet.Buttons;
+        if (menuReceiver!=null)
+        {
+            if ((buttons&MouseDowns)==0 || dispatcher.HasShutdownStarted) return;
+            var press=MenuPress(buttons,GetMessageTime(),GetMessagePos());
+            if (press!=null) dispatcher.BeginInvoke(DispatcherPriority.Input,press);
+            return;
+        }
+        if (!doubleClickRequested || (buttons!=0 && discardOlderInput && BeforeRouteChange(GetMessageTime()))) return;
         // The common motion-only path does not allocate, enumerate windows,
         // or dispatch more messages. A drag that returns to its start is invalid.
         if (buttons==0 && !gesture.Pending) return;
@@ -423,6 +482,8 @@ internal sealed class DesktopActions : IDisposable
     public void Dispose()
     {
         if (disposed) return;
+        menuReceiver=null;
+        unchecked { menuGeneration++; }
         EnableDoubleClick(false);
         disposed = true;
         blankTarget=null;

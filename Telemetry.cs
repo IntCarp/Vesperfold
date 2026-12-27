@@ -6,6 +6,44 @@ using System.Runtime.InteropServices;
 
 // All sizes are bytes. All rates are bytes per second. NaN means that no
 // defensible observation is available for that interval, including warm-up.
+internal sealed class VolumeSample
+{
+    public double ReadRate=double.NaN, WriteRate=double.NaN, DiskFree=double.NaN, DiskTotal=double.NaN;
+}
+
+internal static class MeterDisks
+{
+    // Only local drive letters, never arbitrary PDH paths, UNC shares or filenames.
+    public static string Normalize(string input)
+    {
+        if(String.IsNullOrWhiteSpace(input)||input.Length>256)return "";
+        var letters=new SortedSet<char>();
+        foreach(string token in input.ToUpperInvariant().Split(new[]{' ',',',';','，','；','\t','\r','\n'},StringSplitOptions.RemoveEmptyEntries)){
+            string trimmed=token.EndsWith(":\\",StringComparison.Ordinal)||token.EndsWith(":/",StringComparison.Ordinal)?token.Substring(0,token.Length-2):
+                           token.EndsWith(":",StringComparison.Ordinal)?token.Substring(0,token.Length-1):token;
+            if(trimmed.Length!=token.Length&&trimmed.Length!=1)continue;
+            bool valid=true;
+            foreach(char c in trimmed)if(c<'A'||c>'Z'){valid=false;break;}
+            if(valid)foreach(char c in trimmed)letters.Add(c);
+        }
+        var a=new char[letters.Count];letters.CopyTo(a);return new string(a);
+    }
+    public static bool Local(char letter)
+    {
+        if(letter<'A'||letter>'Z')return false;
+        try{
+            DriveType type=new DriveInfo(letter+":\\").DriveType;
+            return type==DriveType.Fixed||type==DriveType.Removable||type==DriveType.Ram;
+        }catch(Exception){return false;}
+    }
+    public static string Available()
+    {
+        string list="";
+        try{foreach(var d in DriveInfo.GetDrives())if(d.Name.Length>=2&&Local(d.Name[0]))list+=d.Name[0];}catch(Exception){}
+        return Normalize(list);
+    }
+}
+
 internal sealed class MachineSample
 {
     public double Cpu=double.NaN, Memory=double.NaN, Gpu=double.NaN;
@@ -14,11 +52,12 @@ internal sealed class MachineSample
     public double Down=double.NaN, Up=double.NaN;
     public double DiskFree=double.NaN, DiskTotal=double.NaN;
     public string Drive="";
+    public readonly Dictionary<string,VolumeSample> Volumes=new Dictionary<string,VolumeSample>(StringComparer.OrdinalIgnoreCase);
+    public double CpuTemperature=double.NaN, GpuTemperature=double.NaN;
     public DateTime At=DateTime.Now;
 }
 
-// Construct, sample and dispose on one background worker. No timers, WMI
-// subscriptions, remote machines, process queries or persistence.
+// Owned by one background worker. No persistent sensor subscription.
 internal sealed class Telemetry : IDisposable
 {
     [DllImport("kernel32.dll")] static extern bool GetSystemTimes(out ulong idle,out ulong kernel,out ulong user);
@@ -40,6 +79,21 @@ internal sealed class Telemetry : IDisposable
         public Link(ulong down,ulong up){In=down;Out=up;}
     }
     readonly CounterSet disk = new CounterSet(false);
+    readonly Dictionary<char,CounterSet> volumes=new Dictionary<char,CounterSet>();
+    MeterHeat heat;
+    int activeHeat;
+    void CloseHeat()
+    {
+        if(heat!=null){heat.Dispose();heat=null;}
+        activeHeat=0;
+    }
+    void RetainReaders(string selected)
+    {
+        if(volumes.Count==0)return;
+        foreach(char key in new List<char>(volumes.Keys))if(selected.IndexOf(key)<0){
+            volumes[key].Dispose();volumes.Remove(key);
+        }
+    }
     readonly CounterSet gpu = new CounterSet(true);
     Dictionary<ulong,Link> previous;
     bool disposed, timeValid, awakeValid, cpuValid;
@@ -58,24 +112,55 @@ internal sealed class Telemetry : IDisposable
         return true;
     }
 
-    // 1 CPU, 2 RAM, 4 GPU, 8 network, 16 physical I/O, 32 system volume.
+    // 1 CPU, 2 RAM, 4 GPU, 8 network, 16 I/O, 32 free space, 64/128 CPU/GPU temperature.
     // Disabled rate sources discard their baselines. Re-enabling one never
     // averages in the inactive interval, and does not reset other sources.
-    public MachineSample Read(int mask,Func<bool> cancelled=null)
+    public MachineSample Read(int mask,Func<bool> cancelled=null){return Read(mask,cancelled,"");}
+    public MachineSample Read(int mask,Func<bool> cancelled,string drives)
     {
         var result=new MachineSample();
         if(disposed)return result;
         if((mask&1)==0)cpuValid=false;
         if((mask&8)==0)previous=null;
         if((mask&4)==0)gpu.Dispose();
-        if((mask&16)==0)disk.Dispose();
+        drives=(mask&48)==0?"":MeterDisks.Normalize(drives);
+        if((mask&16)==0||drives.Length!=0)disk.Dispose();
+        RetainReaders((mask&16)!=0?drives:"");
+        if(activeHeat!=(mask&192))CloseHeat();
         if((mask&2)!=0){
             if(Interrupted(cancelled))return result;
             try { Memory(result); } catch(Exception) { }
         }
-        if((mask&32)!=0){
+        if(drives.Length!=0){
+            foreach(char letter in drives){
+                if(Interrupted(cancelled))return result;
+                string key=letter+":";
+                var point=new VolumeSample();
+                result.Volumes.Add(key,point);
+                if(!MeterDisks.Local(letter)){
+                    CounterSet missing;
+                    if(volumes.TryGetValue(letter,out missing)){missing.Dispose();volumes.Remove(letter);}
+                    continue;
+                }
+                if((mask&16)!=0&&!volumes.ContainsKey(letter))volumes.Add(letter,new CounterSet(false,key));
+                if((mask&32)!=0)try{
+                    ulong usable,total,free;
+                    if(GetDiskFreeSpaceExW(key+"\\",out usable,out total,out free)&&total>0&&usable<=total){
+                        point.DiskTotal=total;point.DiskFree=usable;
+                    }
+                }catch(Exception){}
+            }
+        }else if((mask&32)!=0){
             if(Interrupted(cancelled))return result;
             try { Capacity(result); } catch(Exception) { }
+        }
+        if((mask&192)!=0){
+            if(Interrupted(cancelled))return result;
+            try{
+                if(heat==null)heat=new MeterHeat();
+                activeHeat=mask&192;
+                heat.Read(activeHeat,cancelled,out result.CpuTemperature,out result.GpuTemperature);
+            }catch(Exception){CloseHeat();}
         }
         if((mask&(1|4|8|16))==0)
         {
@@ -109,7 +194,11 @@ internal sealed class Telemetry : IDisposable
         }
         if((mask&16)!=0){
             if(Interrupted(cancelled))return result;
-            disk.Collect(result,reset,mark,cancelled);
+            if(drives.Length==0)disk.Collect(result,reset,mark,cancelled);
+            else foreach(var entry in volumes){
+                if(Interrupted(cancelled))return result;
+                entry.Value.Collect(result,reset,mark,cancelled,result.Volumes[entry.Key+":"]);
+            }
         }
         if((mask&4)!=0){
             if(Interrupted(cancelled))return result;
@@ -233,11 +322,13 @@ internal sealed class Telemetry : IDisposable
             [FieldOffset(8)] public double Value;
         }
         readonly bool graphics;
+        readonly string volume;
         IntPtr query,first,second;
         bool ready;
         long retry;
         int misses;
-        public CounterSet(bool forGraphics){graphics=forGraphics;}
+        public CounterSet(bool forGraphics):this(forGraphics,null){}
+        public CounterSet(bool forGraphics,string drive){graphics=forGraphics;volume=drive;}
 
         IntPtr Add(string name)
         {
@@ -250,8 +341,9 @@ internal sealed class Telemetry : IDisposable
             if(graphics)first=Add(@"\GPU Engine(*)\Utilization Percentage");
             else
             {
-                first=Add(@"\PhysicalDisk(_Total)\Disk Read Bytes/sec");
-                second=Add(@"\PhysicalDisk(_Total)\Disk Write Bytes/sec");
+                string device=volume==null?@"\PhysicalDisk(_Total)":@"\LogicalDisk("+volume+")";
+                first=Add(device+@"\Disk Read Bytes/sec");
+                second=Add(device+@"\Disk Write Bytes/sec");
             }
             return first!=IntPtr.Zero || second!=IntPtr.Zero;
         }
@@ -323,7 +415,7 @@ internal sealed class Telemetry : IDisposable
             return double.NaN;
         }
 
-        public void Collect(MachineSample value,bool reset,long now,Func<bool> cancelled)
+        public void Collect(MachineSample value,bool reset,long now,Func<bool> cancelled,VolumeSample local=null)
         {
             if(now<retry)return;
             try
@@ -342,8 +434,10 @@ internal sealed class Telemetry : IDisposable
                 }
                 else
                 {
-                    value.ReadRate=Rate(first);value.WriteRate=Rate(second);
-                    missing=double.IsNaN(value.ReadRate)&&double.IsNaN(value.WriteRate);
+                    double read=Rate(first),write=Rate(second);
+                    if(local==null){value.ReadRate=read;value.WriteRate=write;}
+                    else{local.ReadRate=read;local.WriteRate=write;}
+                    missing=double.IsNaN(read)&&double.IsNaN(write);
                 }
                 if(!missing)misses=0;
                 else if(++misses>=3)Backoff(now);
@@ -365,6 +459,6 @@ internal sealed class Telemetry : IDisposable
     {
         if(disposed)return;
         disposed=true;
-        gpu.Dispose();disk.Dispose();previous=null;
+        gpu.Dispose();disk.Dispose();RetainReaders("");CloseHeat();previous=null;
     }
 }

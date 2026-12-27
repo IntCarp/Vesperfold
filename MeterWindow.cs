@@ -14,6 +14,7 @@ internal sealed class MeterWindow : Window {
     readonly Grid host=new Grid(), ink=new Grid(), header=Art.GridOf(24,-1,0,0,0);
     readonly Border plate=new Border{Margin=new Thickness(2),CornerRadius=new CornerRadius(7)};
     MonitorView view;
+    ScrollViewer overflow;
     TextBlock interval;
     Button fold;
     MonitorOptions settings;
@@ -55,32 +56,59 @@ internal sealed class MeterWindow : Window {
     public void Restyle(){
         // The sampler, the desktop window and its click-through state stay untouched.
         BuildHeader();
-        if(view!=null){ink.Children.Remove(view);view=null;}
+        RemoveBody();
         if(settings!=null)Apply(settings);
     }
     public void UpdateInput(){
         if(!preview&&Hwnd!=IntPtr.Zero&&settings!=null)NativeLayer.ClickThrough(this,settings.ClickThrough);
     }
     public void Apply(MonitorOptions m){
+        ApplyBounds(m,MeterPlacement.Resolve(m));
+    }
+    void RemoveBody(){
+        if(overflow!=null){
+            PreviewMouseWheel-=ScrollBody;
+            ink.Children.Remove(overflow);overflow=null;
+        }else if(view!=null)ink.Children.Remove(view);
+        view=null;
+    }
+    void ScrollBody(object sender,MouseWheelEventArgs e){
+        if(overflow==null||settings.ClickThrough||dragging||e.Delta==0)return;
+        double step=MonitorView.BodyHeight(1,settings.Compact);
+        overflow.ScrollToVerticalOffset(overflow.VerticalOffset-step*e.Delta/120.0);
+        e.Handled=true;
+    }
+    void ApplyBounds(MonitorOptions m,Bounds r){
         settings=m;
-        var r=MeterPlacement.Resolve(m);
         Left=preview?-16000:Desk.Dip(r.X);Top=preview?-16000:Desk.Dip(r.Y);
         Width=Desk.Dip(r.Width);Height=Desk.Dip(r.Height);
+        bool clipped=!m.Fold&&r.Height<Desk.PX(m.Height);
         header.Height=m.Fold?29:m.Compact?24:33;
         header.Margin=new Thickness(11,2,7,0);
         header.Cursor=Desk.Data.Locked||m.Locked?Cursors.Hand:Cursors.SizeAll;
-        header.ToolTip=m.Fold?"点击展开并恢复采集":"点击收起，拖动标题移动，右键管理";
+        header.ToolTip=m.Fold?"点击展开并恢复采集":clipped?"滚轮查看更多指标，拖动标题移动，右键管理":"点击收起，拖动标题移动，右键管理";
         interval.Text=m.Fold?"已暂停":m.Period+" S";
         fold.Content=Art.Icon(m.Fold?12:13,Art.Ink,15);
         fold.ToolTip=m.Fold?"展开并恢复采集":"收起并暂停采集";
         System.Windows.Automation.AutomationProperties.SetName(fold,(string)fold.ToolTip);
-        if(m.Fold){
-            if(view!=null){ink.Children.Remove(view);view=null;}
-        }else{
-            if(view==null){view=new MonitorView();ink.Children.Insert(0,view);}
-            view.VerticalAlignment=VerticalAlignment.Top;
-            view.Margin=new Thickness(10,m.Compact?26:35,10,0);
-            view.Height=MonitorView.BodyHeight(m.Mask,m.Compact);
+        if(m.Fold||clipped!=(overflow!=null))RemoveBody();
+        if(!m.Fold){
+            if(view==null){
+                view=new MonitorView{VerticalAlignment=VerticalAlignment.Top};
+                // Keep the original, unscaled rows. Only a card taller than its
+                // monitor needs a scrolling viewport, separate from the header.
+                if(clipped){
+                    overflow=new ScrollViewer{Content=view,Focusable=false,CanContentScroll=false,
+                        HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,
+                        VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
+                    overflow.Resources[typeof(ScrollBar)]=Art.Theme[typeof(ScrollBar)];
+                    ink.Children.Insert(0,overflow);
+                    PreviewMouseWheel+=ScrollBody;
+                }else ink.Children.Insert(0,view);
+            }
+            if(clipped)overflow.Margin=new Thickness(10,m.Compact?26:35,3,5);
+            else view.Margin=new Thickness(10,m.Compact?26:35,10,0);
+            view.Height=MonitorView.BodyHeight(m.Mask,m.Compact,m.Drives);
         }
         PaintSurface();RenderValues();
     }
@@ -88,7 +116,7 @@ internal sealed class MeterWindow : Window {
         if(settings!=null)MonitorView.PaintSurface(settings,plate,ink,header,view);
     }
     public void RenderValues(){
-        if(view!=null&&settings!=null&&!settings.Fold)view.Render(Desk.MeterSamples,settings.Mask,settings.Compact);
+        if(view!=null&&settings!=null&&!settings.Fold)view.Render(Desk.MeterSamples,settings.Mask,settings.Compact,settings.Drives);
     }
     void Toggle(){if(!preview)Desk.Guard(()=>Desk.ModifyMonitor(v=>v.Fold=!v.Fold));}
     void Start(object s,MouseButtonEventArgs e){
@@ -142,6 +170,7 @@ internal sealed class MeterWindow : Window {
         return menu;
     }
     void ShowMenu(){
-        var menu=Menu();menu.PlacementTarget=host;menu.Placement=PlacementMode.MousePoint;menu.IsOpen=true;
+        var menu=Menu();menu.Placement=PlacementMode.MousePoint;
+        Desk.Guard(()=>MenuDismiss.Show(this,menu));
     }
 }

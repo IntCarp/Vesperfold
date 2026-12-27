@@ -216,7 +216,7 @@ internal static class Art {
  <Style TargetType='CheckBox'>
    <Setter Property='Foreground' Value='{INK}'/><Setter Property='Cursor' Value='Hand'/>
    <Setter Property='Template'><Setter.Value><ControlTemplate TargetType='CheckBox'>
-    <StackPanel Orientation='Horizontal'>
+    <StackPanel Orientation='Horizontal' Background='Transparent'>
      <Border Name='Track' Width='34' Height='19' Background='{TRACK}' CornerRadius='10'>
        <Ellipse Name='Dot' Width='13' Height='13' Margin='3,0' HorizontalAlignment='Left' Fill='{DOT}'/>
      </Border>

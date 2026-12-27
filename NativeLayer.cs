@@ -23,6 +23,51 @@ internal static class NativeLayer
     static readonly string[] Carriers = { "Progman", "WorkerW" };
     static IntPtr lastShell, lastHost;
     static long nextOrder;
+    // During an internal drag the temporary OLE targets occupy the very
+    // bottom of our band. Do not move any frame underneath those targets.
+    internal static bool DropActive;
+    internal static Action Recheck;
+    static bool changingOrder,recheckQueued;
+    const int WM_WINDOWPOSCHANGING=0x46, WM_WINDOWPOSCHANGED=0x47, WM_ACTIVATE=6;
+    const int SWP_NOZORDER=4;
+    // WINDOWPOS is two HWNDs, four integers, then a UINT of flags. Intercept
+    // only our own desktop HWNDs. Do not observe input or other applications.
+    static readonly int FlagsOffset=2*IntPtr.Size+16;
+
+    static void RequestRecheck(){
+        nextOrder=0;
+        if(recheckQueued||Recheck==null||DropActive)return;
+        var ui=System.Windows.Threading.Dispatcher.FromThread(System.Threading.Thread.CurrentThread);
+        if(ui==null||ui.HasShutdownStarted)return;
+        recheckQueued=true;
+        ui.BeginInvoke(System.Windows.Threading.DispatcherPriority.Send,new Action(delegate{
+            recheckQueued=false;
+            var action=Recheck;
+            if(action!=null&&!DropActive&&!changingOrder)action();
+        }));
+    }
+    static IntPtr KeepAtDesktop(IntPtr hwnd,int msg,IntPtr w,IntPtr l,ref bool handled){
+        if(changingOrder||Recheck==null)return None;
+        if(msg==WM_ACTIVATE&&(w.ToInt64()&0xffff)!=0)RequestRecheck();
+        if((msg!=WM_WINDOWPOSCHANGING&&msg!=WM_WINDOWPOSCHANGED)||l==None)return None;
+        int flags=Marshal.ReadInt32(l,FlagsOffset);
+        if((flags&SWP_NOZORDER)!=0)return None;
+        // A focus request, WPF activation or the shell restoring a window
+        // must never raise icons above a normal application. Keep the move
+        // and size fields intact. Explicit desktop placement bypasses this.
+        // USER32 can already have resolved HWND_TOP to a real neighbour by
+        // this point. Only PlaceInBand owns the order of a visible layer.
+        if(msg==WM_WINDOWPOSCHANGING&&IsWindowVisible(hwnd))
+            Marshal.WriteInt32(l,FlagsOffset,flags|SWP_NOZORDER);
+        RequestRecheck();
+        return None;
+    }
+    static bool PlaceInBand(IntPtr h,IntPtr after){
+        bool before=changingOrder;
+        changingOrder=true;
+        try{return SetWindowPos(h,after,0,0,0,0,SWP_KEEP);}
+        finally{changingOrder=before;}
+    }
 
     // The caller checks this before constructing an idle HWND sequence. Explicit
     // Arrange calls always inspect the new membership, irrespective of the timer.
@@ -39,6 +84,9 @@ internal static class NativeLayer
     [DllImport("user32")] static extern IntPtr GetWindow(IntPtr h, int command);
     [DllImport("user32")] static extern IntPtr GetAncestor(IntPtr h, uint kind);
     [DllImport("user32")] static extern IntPtr GetShellWindow();
+    [DllImport("user32")] static extern bool GetCursorPos(out System.Drawing.Point point);
+    [DllImport("user32")] static extern IntPtr WindowFromPoint(System.Drawing.Point point);
+    [DllImport("user32")] static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint key, byte alpha, uint flags);
     [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr previous, string cls, string title);
     [DllImport("user32")] static extern int GetWindowLongW(IntPtr h, int key);
     [DllImport("user32")] static extern int SetWindowLongW(IntPtr h, int key, int value);
@@ -61,6 +109,8 @@ internal static class NativeLayer
         int style = GetWindowLongW(hwnd, GWL_EXSTYLE);
         int next = (style | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & ~WS_EX_APPWINDOW;
         if (next != style) SetWindowLongW(hwnd, GWL_EXSTYLE, next);
+        var source=HwndSource.FromHwnd(hwnd);
+        if(source!=null){source.RemoveHook(KeepAtDesktop);source.AddHook(KeepAtDesktop);}
         w.StateChanged -= StateChanged;
         w.StateChanged += StateChanged;
         w.IsVisibleChanged -= VisibilityChanged;
@@ -133,6 +183,7 @@ internal static class NativeLayer
 
     public static void Arrange(IEnumerable<IntPtr> frames)
     {
+        if (DropActive) { nextOrder=0; return; }
         nextOrder = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 3;
         var requested = new HashSet<IntPtr>(frames);
         requested.Remove(None);
@@ -188,8 +239,59 @@ internal static class NativeLayer
                 continue;
             }
             if (ProcessOf(box) != Pid) continue;
-            if (SetWindowPos(box, previous, 0, 0, 0, 0, SWP_KEEP)) previous = box;
+            if (PlaceInBand(box,previous)) previous = box;
             else nextOrder = 0;
+        }
+    }
+
+    static bool OurLayer(IntPtr h)
+    {
+        if (h==None || !IsWindowVisible(h) || IsIconic(h) || ProcessOf(h)!=Pid) return false;
+        int style=GetWindowLongW(h,GWL_EXSTYLE);
+        return (style&(DropStyle|WS_EX_TOPMOST|WS_EX_APPWINDOW))==DropStyle;
+    }
+
+    // Run after Arrange. Walk up from Explorer, keeping the settled icons
+    // next to it. Only lower misplaced icons within our own contiguous band.
+    internal static void LowerIcons(IEnumerable<IntPtr> handles)
+    {
+        if (DropActive || handles==null) return;
+        var icons=new HashSet<IntPtr>(handles);
+        if (icons.Count==0 || icons.Contains(None)) return;
+        IntPtr view,host=Desktop(out view);
+        if (host==None || !IsWindowVisible(host) || IsIconic(host) || !IsWindowVisible(view)) return;
+        IntPtr cursor=host,anchor=None;
+        List<IntPtr> misplaced=null;
+        int limit=icons.Count+320; // allow for up to 200 frames plus hidden shell helpers
+        while (icons.Count!=0)
+        {
+            IntPtr h=GetWindow(cursor,GW_HWNDPREV);
+            if (--limit<0 || h==None || h==cursor) return;
+            cursor=h;
+            if (!OurLayer(h))
+            {
+                if (icons.Contains(h) || (IsWindowVisible(h) && !IsIconic(h))) return;
+                continue;
+            }
+            if (!icons.Remove(h))
+            {
+                if (anchor==None) anchor=h;
+            }
+            else if (anchor!=None)
+            {
+                if (misplaced==null) misplaced=new List<IntPtr>();
+                misplaced.Add(h);
+            }
+        }
+        if (misplaced==null || Desktop(out view)!=host) return;
+        // Insert front to back below the lowest frame. No HWND_TOP fallback,
+        // activation, resizing, or change in relative order among the frames.
+        for (int i=misplaced.Count-1;i>=0;i--)
+        {
+            IntPtr h=misplaced[i];
+            if (DropActive || !OurLayer(h) || !OurLayer(anchor)) return;
+            if (!PlaceInBand(h,anchor)) { nextOrder=0; return; }
+            anchor=h;
         }
     }
 
@@ -286,6 +388,68 @@ internal static class NativeLayer
             hit=GetAncestor(hit,1); // GA_PARENT, never follow an owner popup
         }
         return false;
+    }
+
+    // Require the actual Explorer list to be hidden in its own right. A
+    // temporarily hidden parent (shell restart, desktop transition) won't do.
+    internal static IntPtr DropHost()
+    {
+        IntPtr view, host=Desktop(out view);
+        if (host==None || !IsWindowVisible(host) || IsIconic(host) || !IsWindowVisible(view)) return None;
+        IntPtr list=FindWindowEx(view,None,"SysListView32",null);
+        if (list==None || IsWindowVisible(list) || ProcessOf(list)!=ProcessOf(view)) return None;
+        int style=GetWindowLongW(list,GWL_STYLE);
+        return style!=0 && (style&WS_VISIBLE)==0 ? host : None;
+    }
+
+    internal static bool BareDesktop(int x,int y)
+    {
+        bool nativeList;
+        return DropHost()!=None &&
+            DesktopPoint(WindowFromPoint(new System.Drawing.Point(x,y)),x,y,out nativeList) && !nativeList;
+    }
+
+    // Called once on release for explicit external export. A real Explorer
+    // desktop is also a shell target while its native icon list is visible.
+    internal static bool ShellAtCursor()
+    {
+        System.Drawing.Point point;
+        if (!GetCursorPos(out point)) return false;
+        IntPtr hit=WindowFromPoint(point);
+        bool nativeList;
+        return hit!=None && ProcessOf(hit)!=Pid && DesktopPoint(hit,point.X,point.Y,out nativeList);
+    }
+
+    internal const int DropStyle=WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | 0x80000; // WS_EX_LAYERED
+
+    // The HWND starts hidden. Apply global alpha first, then place and reveal
+    // it in a single operation at the back of the ordinary window band.
+    internal static bool ShowDrop(IntPtr host,IntPtr h,System.Drawing.Rectangle area)
+    {
+        if (host==None || DropHost()!=host || h==None || ProcessOf(h)!=Pid || HasVisibleStyle(h)) return false;
+        int style=GetWindowLongW(h,GWL_EXSTYLE);
+        if ((style&DropStyle)!=DropStyle || (style&(WS_EX_TOPMOST|WS_EX_TRANSPARENT|WS_EX_APPWINDOW))!=0 ||
+            !SetLayeredWindowAttributes(h,0,1,2)) return false; // LWA_ALPHA, zero would pass the drop through
+        IntPtr prev=GetWindow(host,GW_HWNDPREV);
+        if (prev==None || prev==host || (GetWindowLongW(prev,GWL_EXSTYLE)&WS_EX_TOPMOST)!=0) return false;
+        const uint flags=0x10 | 0x200 | 0x40; // NOACTIVATE | NOOWNERZORDER | SHOWWINDOW
+        if (!SetWindowPos(h,prev,area.Left,area.Top,area.Width,area.Height,prev==h ? flags|4u : flags)) return false;
+        ScreenRect r;
+        return IsWindowVisible(h) && (GetWindowLongW(h,GWL_EXSTYLE)&WS_EX_TOPMOST)==0 &&
+               GetWindowRect(h,out r) && r.Left==area.Left && r.Top==area.Top &&
+               r.Right==area.Right && r.Bottom==area.Bottom;
+    }
+
+    internal static bool CheckDrops(IntPtr host,HashSet<IntPtr> handles)
+    {
+        return host!=None && handles.Count!=0 && DropHost()==host && InPlace(host,handles);
+    }
+
+    internal static void HideDrop(IntPtr h)
+    {
+        // Stop hit testing even if OLE cleanup takes time.
+        if (h!=None && ProcessOf(h)==Pid && IsWindowVisible(h))
+            SetWindowPos(h,None,0,0,0,0,SWP_KEEP|0x4|0x80); // NOZORDER | HIDEWINDOW
     }
 
     // Only called for an expanded meter. Skip fully covered desktops without

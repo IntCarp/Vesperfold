@@ -79,6 +79,61 @@ internal static class InteractionCheck {
     static Button ScopeButton(Window w,string label){
         return Elements<Button>(w).Single(b=>AutomationProperties.GetName(b).StartsWith("双击范围 "+label,StringComparison.Ordinal));
     }
+    // Exercise the real WPF hit path, including control templates and layout transforms.
+    // No mouse events, mouse capture or native window moves are needed.
+    static void HubHit(Window hub,Point point,bool drag,string name,FrameworkElement expected=null){
+        var actual=hub.InputHitTest(point) as DependencyObject;
+        bool reached=actual!=null&&(expected==null||actual==expected||expected.IsAncestorOf(actual));
+        Test(reached&&Hub.CanDrag(hub,actual)==drag,
+            (drag?"drag from ":"preserve input on ")+name+" at "+point+" via "+
+            (actual==null?"no hit":actual.GetType().Name));
+    }
+    static void HubCenter(Window hub,FrameworkElement element,bool drag,string name){
+        var center=new Point(element.ActualWidth/2,element.ActualHeight/2);
+        HubHit(hub,element.TranslatePoint(center,hub),drag,name,element);
+    }
+    static void HubDragAreas(Window hub){
+        var scroll=Elements<ScrollViewer>(hub).First(s=>s.ScrollableHeight>0);
+        scroll.ScrollToTop();Pump(hub);
+        var start=new Point(hub.Left,hub.Top);
+        Console.WriteLine("Hub drag hit tests "+hub.ActualWidth+" x "+hub.ActualHeight+(Art.Day?" day":" night"));
+        HubHit(hub,new Point(430,24),true,"top padding");
+        HubHit(hub,new Point(430,85),true,"space below toolbar");
+        HubHit(hub,new Point(hub.ActualWidth-19,125),true,"right margin");
+        HubHit(hub,new Point(hub.ActualWidth/2,hub.ActualHeight-20),true,"bottom margin");
+        HubHit(hub,new Point(19,80),true,"sidebar margin");
+        HubHit(hub,new Point(46,54),true,"sidebar logo");
+        HubCenter(hub,Elements<Border>(hub).Single(b=>b.ToolTip as string=="按住拖动整理中心"),true,"drag handle");
+        HubCenter(hub,Elements<TextBlock>(hub).Single(t=>t.Text=="偏好设置"&&t.FontSize>20),true,"page title");
+        HubCenter(hub,Tool(hub,"我的桌面"),false,"navigation");
+        HubCenter(hub,Tool(hub,"搜索桌面"),false,"search");
+        HubCenter(hub,Tool(hub,"新建整理框"),false,"create");
+        HubCenter(hub,Tool(hub,"关闭"),false,"close");
+        var heading=Elements<TextBlock>(hub).Single(t=>t.Text=="桌面手势");
+        HubHit(hub,heading.TranslatePoint(new Point(-6,8),hub),true,"card padding",(Border)((StackPanel)heading.Parent).Parent);
+        HubCenter(hub,Elements<TextBlock>(hub).Single(t=>t.Text.Contains("双击桌面空白处即可恢复")),true,"card description");
+        var toggle=GestureSwitch(hub);
+        HubCenter(hub,Elements<Border>(toggle).Single(b=>b.Name=="Track"),false,"switch track");
+        var state=(TextBlock)toggle.Content;
+        HubCenter(hub,state,false,"switch label");
+        var gap=state.TranslatePoint(new Point(-4,state.ActualHeight/2),hub);
+        HubHit(hub,gap,false,"gap between switch track and label",toggle);
+        foreach(var label in gestureScopes)HubCenter(hub,ScopeButton(hub,label),false,"scope "+label);
+        var bar=Elements<ScrollBar>(scroll).Single(b=>b.IsVisible&&b.Orientation==Orientation.Vertical);
+        var track=Elements<Track>(bar).Single();
+        HubCenter(hub,track.Thumb,false,"scroll thumb");
+        HubCenter(hub,track.IncreaseRepeatButton,false,"scroll page down");
+        var sort=Elements<TextBlock>(hub).Single(t=>t.Text==Catalog.SortNames[Desk.Data.DesktopSort]);
+        scroll.ScrollToVerticalOffset(sort.TranslatePoint(new Point(),scroll).Y-scroll.ViewportHeight/2);Pump(hub);
+        HubCenter(hub,sort,false,"desktop sort menu button");
+        var field=Elements<TextBox>(hub).Single();
+        scroll.ScrollToEnd();Pump(hub);
+        HubCenter(hub,field,false,"hotkey editing and selection");
+        HubCenter(hub,Elements<TextBlock>(hub).Single(t=>t.Text=="全局搜索快捷键"),true,"scrolled card text");
+        scroll.ScrollToTop();Pump(hub);
+        Test(start==new Point(hub.Left,hub.Top)&&hub.Left< -10000&&!hub.IsActive&&scroll.VerticalOffset==0,
+            "drag checks leave preview offscreen, inactive and at the top");
+    }
     static bool GestureState(Window w,bool enabled,int scope){
         if(Desk.Data.Dbl!=enabled||Desk.Data.DblScope!=scope||GestureSwitch(w).IsChecked!=enabled)return false;
         if(Desk.AllowsGesture(false)!=(enabled&&scope!=1)||Desk.AllowsGesture(true)!=(enabled&&scope!=0))return false;
@@ -102,6 +157,7 @@ internal static class InteractionCheck {
         return true;
     }
     static void GestureControls(Window hub){
+        HubDragAreas(hub);
         var labels=Elements<TextBlock>(hub).Select(t=>t.Text).ToArray();
         Test(Desk.Testing&&Desk.Actions==null&&labels.Contains("桌面手势")&&labels.Contains("双击范围")&&
             labels.Count(t=>t=="双击隐藏图标")==1&&!labels.Contains("双击空白桌面切换只看壁纸")&&
@@ -123,6 +179,7 @@ internal static class InteractionCheck {
         }
         Press(hub,Tool(hub,"切换到白天"));
         Test(Art.Day&&GestureState(hub,true,2),"day mode retains gesture and selected scope");
+        HubDragAreas(hub);
         Press(hub,ScopeButton(hub,"桌面空白处"));
         Test(GestureState(hub,true,0),"desktop-only scope selected in day mode");
         Press(hub,ScopeButton(hub,"整理框"));
@@ -365,6 +422,7 @@ internal static class InteractionCheck {
             !Elements<Image>(hub).Any(i=>i.Source!=null&&i.ActualHeight>100)&&
             !Elements<Border>(hub).Any(b=>b.Background is ImageBrush),"no embedded portrait or image sidebar");
         Test(Tool(hub,"新建整理框").IsEnabled&&Tool(hub,"重命名").IsEnabled,"dashboard create and rename buttons");
+        HubCenter(hub,Tool(hub,"重命名"),false,"transparent rename button");
         Press(hub,Tool(hub,"一键整理"));Test(Elements<TextBlock>(hub).Any(t=>t.Text=="整理桌面"),"organizer tab");
         Press(hub,Tool(hub,"布局备份"));Test(Elements<TextBlock>(hub).Any(t=>t.Text=="保存布局"),"backup tab");
         Press(hub,Tool(hub,"偏好设置"));Test(Elements<TextBlock>(hub).Any(t=>t.Text=="视觉偏好"),"settings tab");

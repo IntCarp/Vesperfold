@@ -7,17 +7,17 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
 
-// The host owns sampling and window placement. This body keeps its six rows,
-// text elements and plots alive across samples and setting changes.
+// The host owns sampling. Reuse each row until the set of selected volumes changes.
 internal sealed class MonitorView : Grid
 {
     static string Blue { get { return Art.Day?"#14658A":"#96D8EC"; } }
     static string Amber { get { return Art.Day?"#964407":"#FFBC7D"; } }
     const int HistoryLength=60;
-    static readonly string[] Names={"CPU","内存","GPU","网络","磁盘","系统盘"};
+    static readonly string[] Names={"CPU","内存","GPU","网络","磁盘","系统盘","CPU 温度","GPU 温度"};
     static readonly string[] Units={"B","KB","MB","GB","TB","PB","EB"};
     static readonly CultureInfo Numbers=CultureInfo.InvariantCulture;
-    readonly Meter[] meters=new Meter[6];
+    readonly List<Meter> meters=new List<Meter>();
+    string displayedDrives;
     int shown=-1;
     bool dense, borderless;
 
@@ -67,53 +67,60 @@ internal sealed class MonitorView : Grid
     void UpdateDividers()
     {
         bool first=true;
-        for(int i=0;i<meters.Length;i++)
-        {
-            bool active=(shown&(1<<i))!=0;
-            meters[i].ShowDivider(active&&!first&&!borderless);
+        foreach(var m in meters){
+            bool active=(shown&(1<<m.Id))!=0;
+            m.ShowDivider(active&&!first&&!borderless);
             if(active)first=false;
         }
     }
-
     public MonitorView()
     {
         IsHitTestVisible=false;
         ClipToBounds=true;
         TextOptions.SetTextRenderingMode(this,TextRenderingMode.Grayscale);
-        for(int i=0;i<meters.Length;i++)
-        {
-            RowDefinitions.Add(new RowDefinition());
-            var m=meters[i]=new Meter(i);
-            Grid.SetRow(m,i);
-            Children.Add(m);
-        }
         Render(null,0,false);
     }
+    void AddRow(int id,string drive)
+    {
+        RowDefinitions.Add(new RowDefinition());
+        var m=new Meter(id,drive);
+        Grid.SetRow(m,meters.Count);meters.Add(m);Children.Add(m);
+    }
     static double RowHeight(bool compact) { return compact ? 24 : 42; }
-    public static double BodyHeight(int mask,bool compact)
+    public static double BodyHeight(int mask,bool compact){return BodyHeight(mask,compact,"");}
+    public static double BodyHeight(int mask,bool compact,string drives)
     {
         int count=0;
-        for(int bits=mask&63;bits!=0;bits&=bits-1)count++;
+        for(int bits=mask&255;bits!=0;bits&=bits-1)count++;
+        int extra=Math.Max(0,MeterDisks.Normalize(drives).Length-1);
+        if((mask&16)!=0)count+=extra;
+        if((mask&32)!=0)count+=extra;
         return count*RowHeight(compact);
     }
-    public void Render(IList<MachineSample> history,int mask,bool compact)
+    public void Render(IList<MachineSample> history,int mask,bool compact){Render(history,mask,compact,"");}
+    public void Render(IList<MachineSample> history,int mask,bool compact,string drives)
     {
-        mask&=63;
-        if(shown!=mask || dense!=compact)
-        {
-            for(int i=0;i<meters.Length;i++)
-            {
-                bool active=(mask&(1<<i))!=0;
+        mask&=255;
+        drives=(mask&48)!=0?MeterDisks.Normalize(drives):"";
+        if(displayedDrives!=drives){
+            displayedDrives=drives;
+            Children.Clear();RowDefinitions.Clear();meters.Clear();
+            AddRow(0,null);AddRow(1,null);AddRow(2,null);AddRow(3,null);
+            if(drives.Length==0){AddRow(4,null);AddRow(5,null);}
+            else foreach(char d in drives){AddRow(4,d+":");AddRow(5,d+":");}
+            AddRow(6,null);AddRow(7,null);
+            shown=-1;
+        }
+        if(shown!=mask||dense!=compact){
+            for(int i=0;i<meters.Count;i++){
+                bool active=(mask&(1<<meters[i].Id))!=0;
                 RowDefinitions[i].Height=new GridLength(active?RowHeight(compact):0);
                 meters[i].Visibility=active?Visibility.Visible:Visibility.Collapsed;
-                if(!active)continue;
-                meters[i].Layout(compact);
+                if(active)meters[i].Layout(compact);
             }
-            shown=mask; dense=compact;
-            UpdateDividers();
+            shown=mask;dense=compact;UpdateDividers();
         }
-        for(int i=0;i<meters.Length;i++)
-            if((mask&(1<<i))!=0)meters[i].Update(history,compact);
+        foreach(var m in meters)if((mask&(1<<m.Id))!=0)m.Update(history,compact);
     }
 
     static bool Valid(double n) { return n>=0 && !Double.IsInfinity(n); }
@@ -122,9 +129,14 @@ internal sealed class MonitorView : Grid
     {
         return Valid(a)&&Valid(b)&&b>0&&a<=b ? 100*(a/b) : double.NaN;
     }
-    static double Value(MachineSample s,int index,bool second)
+    static double Value(MachineSample s,int index,bool second,string letter)
     {
         if(s==null)return double.NaN;
+        if(letter!=null){
+            VolumeSample v;
+            if(!s.Volumes.TryGetValue(letter,out v)||v==null)return Double.NaN;
+            return index==4?(second?v.WriteRate:v.ReadRate):Ratio(v.DiskFree,v.DiskTotal);
+        }
         switch(index)
         {
             case 0:return Percent(s.Cpu);
@@ -132,7 +144,10 @@ internal sealed class MonitorView : Grid
             case 2:return Percent(s.Gpu);
             case 3:return second?s.Up:s.Down;
             case 4:return second?s.WriteRate:s.ReadRate;
-            default:return Ratio(s.DiskFree,s.DiskTotal);
+            case 5:return Ratio(s.DiskFree,s.DiskTotal);
+            default:
+                double n=index==6?s.CpuTemperature:s.GpuTemperature;
+                return n>0&&n<=130?n:Double.NaN;
         }
     }
     static string Pct(double n)
@@ -179,7 +194,7 @@ internal sealed class MonitorView : Grid
             "M2,3 H16 V8 H2 Z M2,11 H16 V16 H2 Z M5,5.5 H6 M5,13.5 H6 M12,5.5 H13 M12,13.5 H13",
             "M2,10 L4,3 H14 L16,10 V15 H2 Z M2,10 H16 M5,12.5 H7 M13,12.5 H13.2"
         };
-        var geo=Geometry.Parse(lines[index]);geo.Freeze();
+        var geo=Geometry.Parse(index<6?lines[index]:"M7,10 V4 A2,2 0 1 1 11,4 V10 A3.5,3.5 0 1 1 7,10 M9,7 V13 M13,4 H16 M13,7 H15");geo.Freeze();
         return new System.Windows.Shapes.Path { Data=geo,Width=18,Height=18,StrokeThickness=1.35,
             Stroke=Art.Solid(Art.Muted),StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,
             StrokeLineJoin=PenLineJoin.Round,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,5,0) };
@@ -196,9 +211,11 @@ internal sealed class MonitorView : Grid
         readonly UniformGrid rates;
         readonly StackPanel values;
         readonly string color;
-        public Meter(int id)
+        readonly string volume;
+        public int Id {get{return index;}}
+        public Meter(int id,string letter)
         {
-            index=id;
+            index=id;volume=letter;
             pair=id==3||id==4;
             color=id==1||id==3||id==5?Blue:Art.Mint;
             ColumnDefinitions.Add(new ColumnDefinition());
@@ -228,7 +245,7 @@ internal sealed class MonitorView : Grid
                 values=Art.Put(this,new StackPanel { VerticalAlignment=VerticalAlignment.Center },2);
                 primary=Lab.Mono("",16,Art.Ink,true);
                 secondary=Lab.Mono("",11,Art.Muted);
-                if(id==5)secondary.FontFamily=Art.Face;
+                if(id>=5)secondary.FontFamily=Art.Face;
                 primary.TextAlignment=secondary.TextAlignment=TextAlignment.Right;
                 values.Children.Add(primary);values.Children.Add(secondary);
             }
@@ -251,8 +268,13 @@ internal sealed class MonitorView : Grid
         public void Layout(bool compact)
         {
             icon.Visibility=compact?Visibility.Collapsed:Visibility.Visible;
-            ColumnDefinitions[0].Width=new GridLength(compact?(index==5?58:36):index==5?65:55);
-            ColumnDefinitions[2].Width=new GridLength(pair?compact?0:88:index==1||index==5?compact?64:82:58);
+            ColumnDefinitions[0].Width=new GridLength(index>=6?(compact?64:86):compact?(index==5?58:36):index==5?65:55);
+            ColumnDefinitions[2].Width=new GridLength(index>=6?(compact?66:78):pair?compact?0:88:index==1||index==5?compact?64:82:58);
+            if(index==4&&volume!=null){
+                name.Text=compact?volume:"磁盘";
+                drive.Text=compact?"":volume;
+                drive.Visibility=compact?Visibility.Collapsed:Visibility.Visible;
+            }
             plot.Margin=new Thickness(4,compact?5:8,5,compact?5:8);
             plot.Visibility=compact&&pair?Visibility.Collapsed:Visibility.Visible;
             if(pair)
@@ -263,27 +285,37 @@ internal sealed class MonitorView : Grid
                 rates.Columns=compact?2:1;
                 primary.FontSize=secondary.FontSize=compact?11.5:12.5;
             }
-            else primary.FontSize=compact?13:index==5?14.5:16;
+            else primary.FontSize=compact?13:index>=5?14.5:16;
         }
         public void Update(IList<MachineSample> history,bool compact)
         {
             var s=history==null||history.Count==0?null:history[history.Count-1];
-            double n=Value(s,index,false);
-            if(!compact||!pair)plot.Update(history,index);
+            double n=Value(s,index,false,volume);
+            if(!compact||!pair)plot.Update(history,index,volume);
             if(pair)
             {
                 primary.Text=Bytes(n,true);
-                secondary.Text=Bytes(Value(s,index,true),true);
+                secondary.Text=Bytes(Value(s,index,true,volume),true);
+                return;
+            }
+            if(index>=6){
+                primary.Text=Valid(n)?n.ToString("0.#",Numbers)+" °C":"—";
+                primary.Foreground=Art.Solid(Valid(n)?Art.Ink:Art.Muted);
+                secondary.Text=Valid(n)?"":"暂无读数";
+                secondary.Visibility=compact||Valid(n)?Visibility.Collapsed:Visibility.Visible;
                 return;
             }
             bool storage=index==5;
             if(storage)
             {
-                string disk=DriveName(s);
-                name.Text=compact?(disk==""?"可用空间":disk+" 可用"):Names[index];
+                string disk=volume??DriveName(s);
+                name.Text=compact?(disk==""?"可用空间":disk+" 可用"):volume==null?Names[index]:"可用";
                 drive.Text=compact?"":disk;
             }
-            primary.Text=storage?Bytes(s==null?double.NaN:s.DiskFree,false):Pct(n);
+            VolumeSample vol=null;
+            if(s!=null&&volume!=null)s.Volumes.TryGetValue(volume,out vol);
+            double free=volume==null?(s==null?Double.NaN:s.DiskFree):(vol==null?Double.NaN:vol.DiskFree);
+            primary.Text=storage?Bytes(free,false):Pct(n);
             primary.Foreground=Art.Solid(primary.Text=="—"?Art.Muted:
                 (storage&&n<10)||(!storage&&n>=90)?Amber:Art.Ink);
             secondary.Text=compact?"":storage?(Valid(n)?"可用 "+Pct(n):"可用空间"):index==1?Capacity(s):"";
@@ -319,17 +351,17 @@ internal sealed class MonitorView : Grid
             fill.Freeze();
         }
 
-        public void Update(IList<MachineSample> history,int index)
+        public void Update(IList<MachineSample> history,int index,string letter)
         {
             int length=history==null?0:history.Count;
             count=Math.Min(HistoryLength,length);
-            ceiling=dual?1:100;
+            ceiling=dual?1:index>=6?120:100;
             for(int i=0;i<count;i++)
                 for(int channel=0;channel<(dual?2:1);channel++)
                 {
-                    double n=Value(history[length-count+i],index,channel==1);
+                    double n=Value(history[length-count+i],index,channel==1,letter);
                     samples[channel][i]=n;
-                    if(dual&&Valid(n))ceiling=Math.Max(ceiling,n);
+                    if((dual||index>=6)&&Valid(n))ceiling=Math.Max(ceiling,n);
                 }
             InvalidateVisual();
         }

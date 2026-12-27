@@ -26,4 +26,24 @@ function Write-VesperfoldPackage([string]$title,[string[]]$entries){
     Get-Item -LiteralPath $outFile |Select-Object Name,Length
 }
 Write-VesperfoldPackage 'Vesperfold-便携版.zip' @('Vesperfold.exe','使用说明.txt')
-Write-VesperfoldPackage 'Vesperfold-源码.zip' ($modules+@('Vesperfold.ico','Vesperfold.png','Tests/InteractionCheck.cs','Tests/verify-ui.ps1','Tests/GestureCheck.cs','Tests/verify-gesture.ps1','Tests/ThemeLifetime.cs','Tests/verify-themes.ps1','Tests/MonitorCheck.cs','Tests/verify-monitor.ps1','Tests/AggregateLab.cs','Tests/verify-telemetry.ps1','build.ps1','package.ps1','verify-frames.ps1','使用说明.txt','开发说明.md'))
+$tests=@(
+    'Tests/InteractionCheck.cs','Tests/verify-ui.ps1',
+    'Tests/GestureCheck.cs','Tests/verify-gesture.ps1',
+    'Tests/HoverCheck.cs','Tests/verify-hover.ps1',
+    'Tests/FrameSearchCheck.cs','Tests/verify-frame-search.ps1',
+    'Tests/MenuDismissCheck.cs','Tests/verify-menu.ps1',
+    'Tests/NativeFileMenuCheck.cs','Tests/verify-native-menu.ps1',
+    'Tests/FrameDropCheck.cs','Tests/verify-frame-drop.ps1',
+    'Tests/DesktopDropCheck.cs','Tests/verify-desktop-drop.ps1',
+    'Tests/PositionCheck.cs','Tests/verify-positions.ps1',
+    'Tests/IsolatedOle.cs','Tests/verify-ole.ps1',
+    'Tests/ThemeLifetime.cs','Tests/verify-themes.ps1',
+    'Tests/MonitorCheck.cs','Tests/verify-monitor.ps1',
+    'Tests/AggregateLab.cs','Tests/verify-telemetry.ps1',
+    'Tests/MeterExtrasCheck.cs','Tests/verify-meter-extras.ps1',
+    'Tests/MeterPanelCheck.cs','Tests/verify-meter-panel.ps1',
+    'Tests/MeterHeatCheck.cs','Tests/verify-heat.ps1'
+)
+Write-VesperfoldPackage 'Vesperfold-源码.zip' ($modules+$tests+@(
+    'Tests/verify-all.ps1','Vesperfold.ico','Vesperfold.png','build.ps1','package.ps1','verify-frames.ps1','使用说明.txt','开发说明.md'
+))

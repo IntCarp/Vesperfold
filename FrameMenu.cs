@@ -6,7 +6,7 @@ using System.Windows.Controls.Primitives;
 
 internal sealed partial class Frame {
     void Change(Action fix){
-        Desk.Snapshot();fix();page=0;viewer.ScrollToTop();Build();Desk.Changed();
+        Desk.Snapshot();fix();page=0;viewer.ScrollToTop();if(Loose)Desk.Refresh();else{Build();Desk.Changed();}
     }
     static MenuItem Cmd(ItemsControl target,string caption,Action action,int icon=-1,bool on=false){
         return Art.Command(target,caption,action==null?null:(Action)(()=>Desk.Guard(action)),icon,on);
@@ -78,7 +78,10 @@ internal sealed partial class Frame {
         if(single)Cmd(menu,"打开",()=>Desk.Open(file),30);
         var dest=Cmd(menu,"整理到…",null,22);
         Cmd(dest,"新整理框…",()=>Desk.AddWith(files),40);
-        if(!Loose)Cmd(dest,"桌面左侧",()=>Desk.Place(files,null),24);
+        if(!Loose||Placed){
+            var back=Cmd(dest,Desk.Data.Managed?"桌面左侧":"系统桌面",()=>Desk.Place(files,null),24);
+            back.IsEnabled=Desk.Data.Managed||files.All(p=>Desk.Special(p)||Desk.IsDesktop(p));
+        }
         if(Desk.Data.Regular.Any())Art.Rule(dest);
         foreach(var box in Desk.Data.Regular){
             var label=Desk.GroupTitle(box);
@@ -117,6 +120,7 @@ internal sealed partial class Frame {
     }
 
     void LooseSort(ItemsControl menu){
+        if(Desk.Data.Spots.Count>0)Cmd(menu,"全部收回桌面左侧",Desk.GatherIcons,24);
         var sort=Cmd(menu,"左侧图标排序",null,25);
         for(int i=0;i<Catalog.SortNames.Length;i++){
             int n=i;
@@ -192,11 +196,37 @@ internal sealed partial class Frame {
 
     void ShowMenu(string file){
         Desk.Guard(delegate{
-            var m=MenuFor(file);
-            m.PlacementTarget=this;
-            m.Closed+=delegate{Desk.Busy=false;if(transient&&!IsMouseOver)closing.Start();};
-            Desk.Busy=true;
-            try{m.IsOpen=true;}catch{Desk.Busy=false;throw;}
+            if(file!=null&&!Desk.Testing){
+                if(Desk.Busy||!Desk.LiveSourcesAllowed||!IsVisible)return;
+                var files=Selection(file);
+                if(files.Length==0)return;
+                Action rename=files.Length==1&&!Desk.Special(file)?
+                    (Action)(()=>LocalFiles.Rename(file,Desk.Renamed,Desk.AfterFile)):null;
+                Action organize=delegate{
+                    if(IsVisible&&!Desk.Closing&&visible.Any(p=>Desk.Eq(p,file)))MenuDismiss.Show(this,MenuFor(file));
+                };
+                if(Desk.ShowFileMenu(this,files,rename,organize))return;
+            }
+            MenuDismiss.Show(this,MenuFor(file));
         });
+    }
+}
+
+internal static partial class Desk {
+    internal static bool ShowFileMenu(Frame owner,string[] files,Action rename,Action organize){
+        bool shown;
+        Action command=null;
+        Busy=true;
+        try{
+            ResetInput();owner.PauseHover();
+            shown=NativeFileMenu.Show(owner,files,rename==null?null:(Action)(()=>command=rename),()=>command=organize);
+        }finally{
+            Busy=false;
+            ResetInput();
+            if(owner.IsVisible)owner.ResumeHover();
+            if(!Closing&&LiveSourcesAllowed)Order();
+        }
+        if(command!=null)Post(()=>{if(!Closing)Guard(command);});
+        return shown;
     }
 }

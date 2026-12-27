@@ -170,7 +170,7 @@ internal static class LocalFiles
         refresh();
     }
 
-    static void Rename(string path, Action<string,string> renamed, Action refresh)
+    internal static void Rename(string path, Action<string,string> renamed, Action refresh)
     {
         path = Source(path);
         string name = Dialogs.Ask("重命名磁盘上的项目", Path.GetFileName(path));

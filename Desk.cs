@@ -127,7 +127,7 @@ internal static partial class Desk {
     }
     public static void Normalize(){
         if(Data.Monitor==null)Data.Monitor=new MonitorOptions();
-        Data.Monitor.Normalize();
+        Data.Monitor.Normalize();TrimSpots();
         Data.DblScope=ValidScope(Data.DblScope);
         Data.DesktopSize=Math.Max(0,Math.Min(2,Data.DesktopSize));
         Data.DesktopSort=Math.Max(0,Math.Min(Catalog.SortNames.Length-1,Data.DesktopSort));
@@ -240,33 +240,23 @@ internal static partial class Desk {
         }catch(Exception ex){Warn("无法打开该项目。"+ex.Message);}
     }
     static void ShowFrames(){
+        if(!Testing&&NativeLayer.Recheck==null)NativeLayer.Recheck=RepairLayers;
         if(Hidden||Testing)return;
         foreach(var w in windows)if(!w.IsVisible)w.Show();
         ApplyMeter();Order();Activity.Tick();Soon();
         if(Data.Managed)NativeLayer.CoverIcons();else NativeLayer.RestoreIcons();
     }
-    static void Order(){NativeLayer.Arrange(LayerHandles());}
-    public static void Drag(UIElement tile,DataObject payload,string format,string[] files,Box from){
-        Action pending=null;
-        QuickDrop dock=null;
-        try{
-            Busy=true;
-            if(Data.DropBar&&!Testing){
-                bool pin=Data.Boxes.Any(z=>z.Frequent&&z!=from)&&files.All(Local);
-                dock=new QuickDrop(files,format,from!=null,pin);
-                dock.Show();
-                NativeLayer.Arrange(LayerHandles().Concat(new[]{dock.Hwnd}));
-            }
-            var result=DragDrop.DoDragDrop(tile,payload,DragDropEffects.Copy|DragDropEffects.Link);
-            if(result!=DragDropEffects.None&&dock!=null)pending=dock.Pending;
-        }finally{
-            Busy=false;
-            if(dock!=null)dock.Close();
-        }
-        if(pending!=null)Post(()=>Guard(pending));
+    static void Order(){
+        NativeLayer.Arrange(LayerHandles());
+        if(Data.Managed)
+            NativeLayer.LowerIcons(windows.Where(f=>f.Model==null&&f.IsVisible).Select(f=>f.Hwnd));
+    }
+    static void RepairLayers(){
+        if(!Testing&&!Closing&&LiveSourcesAllowed&&Dragging==null)Order();
     }
     public static void Redraw(Box b){
-        var frame=windows.FirstOrDefault(w=>w.Model==b);if(frame!=null)frame.Build();
+        var frame=windows.FirstOrDefault(w=>w.Model==b);
+        if(frame!=null){frame.Build();if(b!=null)ReflowDesktop();}
     }
     public static void Refresh(bool clear=false){
         if(clear){ShellIcons.Clear();Catalog.Reset();}
@@ -275,8 +265,9 @@ internal static partial class Desk {
             if(w.Model==null?!Data.Managed:!Data.Boxes.Contains(w.Model)){windows.Remove(w);w.Close();}
         }
         foreach(var b in Data.Boxes)if(!windows.Any(w=>w.Model==b))windows.Add(new Frame(b));
-        if(Data.Managed&&!windows.Any(w=>w.Model==null))windows.Add(new Frame(null));
-        foreach(var w in windows)w.Build();
+        foreach(var w in windows)if(w.Model!=null)w.Build();
+        DesktopWindows();
+        foreach(var w in windows)if(w.Model==null)w.Build();
         ShowFrames();Changed();Hub.GroupsChanged();
     }
     public static void DropAt(string[] items,Box target,string hit,bool after){
@@ -298,9 +289,9 @@ internal static partial class Desk {
         }
         int at=hit==null?-1:list.FindIndex(p=>Eq(p,hit));
         if(at>=0&&after)at++;
-        Place(items,target,at,!manual);
+        Place(items,target,at,!manual,null,true);
     }
-    public static void Place(IEnumerable<string> paths,Box target,int at=-1,bool remember=true){
+    public static void Place(IEnumerable<string> paths,Box target,int at=-1,bool remember=true,System.Drawing.Point? desktopPoint=null,bool dropped=false){
         if(target!=null&&!Data.Boxes.Contains(target))return;
         var selected=paths.Where(p=>Special(p)||Local(p)).Distinct(Compare).ToList();
         if(selected.Count==0)return;
@@ -316,10 +307,20 @@ internal static partial class Desk {
         if(target!=null&&target.Recent)return;
         if(remember)Snapshot();
         var to=target==null?Data.Loose:target.Items;
+        string incoming=dropped&&target!=null?selected.FirstOrDefault(p=>!to.Contains(p,Compare)):null;
         if(at>=0)at-=to.Take(at).Count(p=>selected.Contains(p,Compare));
         foreach(var group in Data.Regular.Select(b=>b.Items).Concat(new[]{Data.Loose}))group.RemoveAll(p=>selected.Contains(p,Compare));
         if(at<0||at>to.Count)at=to.Count;
-        to.InsertRange(at,selected);Refresh();
+        to.InsertRange(at,selected);
+        int beforeSpots=Data.Spots.Count;
+        UpdateSpots(selected,target==null?desktopPoint:null);
+        if(dropped&&target!=null&&!String.IsNullOrEmpty(target.Filter)&&selected.Any(p=>Catalog.Classify(p)!=target.Filter))
+            target.Filter="";
+        var receiving=incoming==null?null:windows.FirstOrDefault(w=>w.Model==target);
+        if(receiving!=null)receiving.PrepareIncoming(selected,incoming);
+        Refresh();
+        if(receiving!=null)receiving.RevealIncoming(incoming);
+        if(beforeSpots!=Data.Spots.Count)Hub.Reload();
     }
     public static void Remove(Box box){
         if(box==null||!Data.Boxes.Contains(box))return;
@@ -401,9 +402,13 @@ internal static partial class Desk {
         }
     }
     public static void FoldAll(bool folded){Snapshot();foreach(var b in Data.Boxes)b.Fold=folded;Refresh();}
+    static void TrayDoubleClick(object sender,Forms.MouseEventArgs e){
+        if(e.Button!=Forms.MouseButtons.Left||Closing)return;
+        Post(()=>{if(!Closing)Guard(()=>Hub.Open(0));});
+    }
     static void Tray(){
-        tray=new Forms.NotifyIcon{Icon=System.Drawing.Icon.ExtractAssociatedIcon(Forms.Application.ExecutablePath),Text="Vesperfold  ·  右键打开整理中心",Visible=true};
-        tray.DoubleClick+=delegate{if(clean)WallpaperOnly();else Toggle();};
+        tray=new Forms.NotifyIcon{Icon=System.Drawing.Icon.ExtractAssociatedIcon(Forms.Application.ExecutablePath),Text="Vesperfold  ·  双击打开主页 · 右键显示菜单",Visible=true};
+        tray.MouseDoubleClick+=TrayDoubleClick;
         var m=new Forms.ContextMenuStrip{ShowImageMargin=false,ShowCheckMargin=true,Font=new System.Drawing.Font("Microsoft YaHei UI",9.5f)};
         Func<string,Action,Forms.ToolStripMenuItem> add=(name,action)=>{
             var i=new Forms.ToolStripMenuItem(name);

@@ -14,15 +14,21 @@ public sealed class MonitorOptions {
     [XmlAttribute] public bool Enabled,Compact=true,Borderless=true,ClearPanel,UseAccent;
     [XmlAttribute] public bool ClickThrough,Locked,Fold,Positioned;
     [XmlAttribute] public int X,Y,Width=261,Mask=63,Period=2,Alpha=164;
+    [XmlAttribute] public string Drives="";
+    [XmlAttribute,System.ComponentModel.DefaultValue(48)] public int DiskSelection=48;
     public MonitorOptions Copy(){return (MonitorOptions)MemberwiseClone();}
     public void Normalize(){
-        Mask&=63;if(Mask==0)Mask=3;
+        Mask&=255;if(Mask==0)Mask=3;
+        DiskSelection&=48;
+        if((Mask&48)!=0)DiskSelection=Mask&48;
+        else if(DiskSelection==0)DiskSelection=48;
+        Drives=MeterDisks.Normalize(Drives);
         if(Period!=1&&Period!=2&&Period!=5)Period=2;
         Width=Math.Max(230,Math.Min(415,Width));
         Alpha=Math.Max(13,Math.Min(230,Alpha));
         if(X< -200000||Y< -200000||X>200000||Y>200000)Positioned=false;
     }
-    [XmlIgnore] public double ExpandedHeight {get{return (Compact?31:45)+MonitorView.BodyHeight(Mask,Compact);}}
+    [XmlIgnore] public double ExpandedHeight {get{return (Compact?31:45)+MonitorView.BodyHeight(Mask,Compact,Drives);}}
     [XmlIgnore] public double Height {get{return Fold?33:ExpandedHeight;}}
     internal void Pin(Bounds position){
         Positioned=true;X=position.Left;Y=position.Top;
@@ -41,13 +47,16 @@ internal sealed class MeterPump : IDisposable {
     readonly Action<MachineSample> update;
     Thread thread;
     int mask,period,version;
+    string drives="";
     bool disposed,queued;
     MachineSample last;
     public MeterPump(Action<Action> dispatcher,Action<MachineSample> deliver){send=dispatcher;update=deliver;}
-    public void Configure(int selected,int seconds){
+    public void Configure(int selected,int seconds){Configure(selected,seconds,"");}
+    public void Configure(int selected,int seconds,string letters){
+        letters=(selected&48)!=0?MeterDisks.Normalize(letters):"";
         lock(gate){
-            if(disposed||mask==selected&&(selected==0||period==seconds))return;
-            mask=selected;period=seconds;version++;last=null;
+            if(disposed||mask==selected&&(selected==0||period==seconds&&drives==letters))return;
+            mask=selected;period=seconds;drives=letters;version++;last=null;
             if(thread==null&&selected!=0){
                 thread=new Thread(Run){IsBackground=true,Name="Vesperfold.SystemStats",Priority=ThreadPriority.BelowNormal};
                 thread.Start();
@@ -57,10 +66,10 @@ internal sealed class MeterPump : IDisposable {
     }
     void Run(){
         for(;;){
-            int id,active,interval;
+            int id,active,interval;string selectedDrives;
             lock(gate){
                 if(disposed||mask==0){thread=null;Monitor.PulseAll(gate);return;}
-                id=version;active=mask;interval=1000*period;
+                id=version;active=mask;interval=1000*period;selectedDrives=drives;
             }
             try{
                 using(var counters=new Telemetry()){
@@ -69,7 +78,7 @@ internal sealed class MeterPump : IDisposable {
                         var sw=Stopwatch.StartNew();
                         lock(gate){if(id!=version||disposed)break;}
                         MachineSample point;
-                        try{point=counters.Read(active,cancelled);}catch(Exception){point=new MachineSample();}
+                        try{point=counters.Read(active,cancelled,selectedDrives);}catch(Exception){point=new MachineSample();}
                         bool notify=false;
                         lock(gate){
                             if(id!=version||disposed)break;
@@ -212,6 +221,7 @@ internal static partial class Desk {
         return true;
     }
     static int samplingMask,samplingPeriod;
+    static string samplingDrives="";
     static void StartVisuals(){
         SystemAccent.Changed+=PaintAccent;
         SystemEvents.SessionSwitch+=SwitchSession;SystemEvents.PowerModeChanged+=Power;
@@ -257,17 +267,18 @@ internal static partial class Desk {
         samples.Add(s);meter.RenderValues();MeterPanel.UpdateSample();
     }
     internal static int LiveMask(MonitorOptions opt,bool active,bool visible){
-        return active&&visible&&opt.Enabled&&!opt.Fold?opt.Mask&63:0;
+        return active&&visible&&opt.Enabled&&!opt.Fold?opt.Mask&255:0;
     }
     static void SyncSampling(){
         if(Testing||Closing)return;
         var options=Data.Monitor;
         int next=LiveMask(options,LiveSourcesAllowed,meter!=null&&meter.IsVisible&&meter.WindowState!=WindowState.Minimized);
         if(next!=0&&NativeLayer.Covered(meter.Hwnd))next=0;
-        if(next==samplingMask&&(next==0||options.Period==samplingPeriod))return;
-        samplingMask=next;samplingPeriod=options.Period;samples.Clear();
+        string selected=(next&48)==0?"":MeterDisks.Normalize(options.Drives);
+        if(next==samplingMask&&(next==0||options.Period==samplingPeriod&&selected==samplingDrives))return;
+        samplingMask=next;samplingPeriod=options.Period;samplingDrives=selected;samples.Clear();
         if(pump==null&&next!=0)pump=new MeterPump(Post,Receive);
-        if(pump!=null)pump.Configure(next,samplingPeriod);
+        if(pump!=null)pump.Configure(next,samplingPeriod,selected);
         if(meter!=null)meter.RenderValues();MeterPanel.UpdateSample();
     }
     static void ApplyMeter(){
@@ -301,7 +312,7 @@ internal static partial class Desk {
         if(options==null)return;
         var next=options.Copy();next.Normalize();
         Snapshot();Data.Monitor=next;Changed();
-        if(!Testing){ApplyMeter();Order();Hub.Reload();}
+        if(!Testing){ApplyMeter();ReflowDesktop();Order();Hub.Reload();}
     }
     public static void ModifyMonitor(Action<MonitorOptions> apply){
         var copy=Data.Monitor.Copy();apply(copy);SetMonitor(copy);

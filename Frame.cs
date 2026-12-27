@@ -18,7 +18,7 @@ internal sealed partial class Frame:Window {
     bool Loose {get{return Model==null;}}
     bool transient;
     internal bool BodyVisible {get{return !Folded;}}
-    bool Folded {get{return !Loose&&Model.Fold&&!transient;}}
+    bool Folded {get{return !Loose&&Model.Fold&&!transient&&!FrameSearching;}}
     bool Locked {get{return !Loose&&Model.ActiveLock;}}
     bool ListMode {get{return !Loose&&Model.List;}}
     bool ClearPanel {get{return !Loose&&Model.NoFill;}}
@@ -36,14 +36,14 @@ internal sealed partial class Frame:Window {
     double Picture {get{return ListMode?17:Loose?DesktopIconSize[IconScale]:BoxIconSize[IconScale];}}
     static readonly double[] LooseRows={73,84,97},LooseCols={68,76,82.67},GridCols={56,76,94};
     public static double LeftWidth(double height){
-        var d=Desk.Data;int scale=Math.Max(0,Math.Min(2,d.DesktopSize));
-        double rows=Math.Max(1,Math.Floor((height-6)/LooseRows[scale]));
-        double cols=Math.Max(1,Math.Ceiling(d.Loose.Count/rows));
-        return Math.Ceiling(Math.Min(4,cols)*LooseCols[scale])+1;
+        var d=Desk.Data;
+        double rows=Math.Max(1,Math.Floor((height-6)/Desk.Dip(CellHeight)));
+        double cols=Math.Max(1,Math.Ceiling(Math.Max(0,d.Loose.Count-d.Spots.Count)/rows));
+        return Math.Ceiling(Math.Min(4,cols)*Desk.Dip(CellWidth))+1;
     }
     double MinimumHeight {get{return 54+(ListMode?27:Picture+35)+(Model.Paths.Count>PageSize?24:0);}}
     double Row {get{
-        if(Loose)return LooseRows[IconScale];
+        if(Loose)return Desk.Dip(CellHeight);
         double nominal=ListMode?28:GridRowHeight[IconScale];
         if(Model.Dates||Folded)return nominal;
         double free=Height-Bar-4-(pager!=null&&pager.Visibility==Visibility.Visible?35:11)-1;
@@ -52,9 +52,8 @@ internal sealed partial class Frame:Window {
         double row=Math.Min(free/count,ListMode?34:nominal*1.5);
         return Math.Max(min,Math.Floor(row*Desk.Scale)/Desk.Scale);
     }}
-    double Column {get{return Loose?LooseCols[IconScale]:GridCols[IconScale];}}
+    double Column {get{return Loose?Desk.Dip(CellWidth):GridCols[IconScale];}}
     double Bar {get{return Loose?0:Folded?36:38;}}
-    const string DragKey="Vesperfold.LocalItems.3";
     const int PageSize=96;
     readonly Border plate=new Border(),divider=new Border(),grip=new Border();
     readonly System.Windows.Shapes.Path edge=new System.Windows.Shapes.Path{IsHitTestVisible=false,StrokeLineJoin=PenLineJoin.Bevel};
@@ -112,13 +111,8 @@ internal sealed partial class Frame:Window {
             root.Children.Add(plate);root.Children.Add(edge);root.Children.Add(indexMark);
             plate.SizeChanged+=delegate{Cut();};
             CreateHeader();
-            delay.Interval=TimeSpan.FromMilliseconds(310);
-            delay.Tick+=delegate{delay.Stop();if(Desk.Data.Hover&&IsMouseOver&&Folded&&!Desk.Busy&&!HeaderPending){transient=true;Build();}};
-            closing.Interval=TimeSpan.FromMilliseconds(420);
-            closing.Tick+=delegate{if(!transient||IsMouseOver){closing.Stop();return;}if(!Desk.Busy){closing.Stop();transient=false;Build();}};
-            MouseEnter+=delegate{closing.Stop();if(Folded&&Desk.Data.Hover&&!HeaderPending)delay.Start();Fade(grip,.9);};
-            MouseLeave+=delegate{delay.Stop();if(transient)closing.Start();Fade(grip,ClearPanel ? .44 : 0);};
-            Closed+=delegate{closing.Stop();delay.Stop();if(resizeTimer!=null)resizeTimer.Stop();if(rescue!=null)rescue.Stop();};
+            SetupHover();
+            Closed+=delegate{if(resizeTimer!=null)resizeTimer.Stop();if(rescue!=null)rescue.Stop();};
         }
         viewer.Content=tiles;viewer.VerticalScrollBarVisibility=ScrollBarVisibility.Hidden;viewer.HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled;
         viewer.CanContentScroll=false;viewer.ScrollChanged+=delegate{UpdateThumb();ScheduleImages();};
@@ -149,11 +143,11 @@ internal sealed partial class Frame:Window {
             var next=viewer.VerticalOffset-Math.Sign(e.Delta)*Row*(ListMode?2:1);
             viewer.ScrollToVerticalOffset(next);e.Handled=true;
         };
-        MouseRightButtonUp+=(s,e)=>{if(!e.Handled)ShowMenu(null);e.Handled=true;};
+        MouseRightButtonUp+=(s,e)=>{if(FrameSearching&&frameQuery.IsMouseOver)return;if(!e.Handled)ShowMenu(null);e.Handled=true;};
         WatchGestures();
         MouseMove+=Track;MouseLeftButtonUp+=Finish;LostMouseCapture+=delegate{if(tracking)AbortTracking();};
-        AllowDrop=true;DragOver+=Over;Drop+=Dropped;
-        DragLeave+=delegate{DropFeedback(false);};
+        AllowDrop=true;DragEnter+=Over;DragOver+=Over;Drop+=Dropped;
+        DragLeave+=delegate{if(!Loose)HoverDrop(false);DropFeedback(false);MarkInsertion(null,false);};
     }
     void CreateHeader(){
         header.VerticalAlignment=VerticalAlignment.Top;header.Background=Brushes.Transparent;
@@ -162,7 +156,8 @@ internal sealed partial class Frame:Window {
         title=Art.Put(header,Art.Text("",13.5,Art.Ink,true),1);title.Margin=new Thickness(4,0,4,0);
         counter=Art.Put(header,new Border{CornerRadius=new CornerRadius(6),Padding=new Thickness(6,1,6,1),VerticalAlignment=VerticalAlignment.Center,MinWidth=23,Height=19,Margin=new Thickness(3,0,5,0)},2);
         badge=Text("",11.5);badge.FontFamily=new FontFamily("Segoe UI");badge.FontWeight=FontWeights.SemiBold;counter.Child=badge;
-        search=Art.Put(header,Art.Flat(15,"搜索桌面和本机",()=>Desk.Guard(Desk.Search),Art.Ink,24),3);
+        search=Art.Put(header,Art.Flat(15,"在此框内搜索",()=>Desk.Guard(ToggleFrameSearch),Art.Ink,24),3);
+        PreviewKeyDown+=FrameSearchKey;
         extras=Art.Put(header,Art.Flat(14,"整理框菜单",()=>ShowMenu(null),Art.Ink,24),4);
         chevron=Art.Put(header,Art.Flat(12,"展开",Toggle,Art.Ink,24),5);
         header.MouseLeftButtonDown+=(s,e)=>{Start(e,false);e.Handled=true;};
@@ -235,7 +230,7 @@ internal sealed partial class Frame:Window {
         // Alpha zero on the open body lets the shell receive input. The title is a drag target.
         title.Foreground=Art.Solid(LabelColor);
         title.Effect=LabelShadow;
-        search.Content=Art.Icon(15,LabelColor,16);extras.Content=Art.Icon(14,LabelColor,16);
+        search.Content=Art.Icon(FrameSearching?16:15,LabelColor,16);extras.Content=Art.Icon(14,LabelColor,16);
         handle.Background=Tone(86,!LightGlass);
         ((System.Windows.Shapes.Path)grip.Child).Stroke=Tone(168,!LightGlass);
         dropHighlight=false;header.Background=ClearPanel?Tone(1):Brushes.Transparent;
@@ -246,8 +241,8 @@ internal sealed partial class Frame:Window {
         counter.Background=ClearPanel?Brushes.Transparent:Art.Tint(Accent,38);badge.Foreground=Art.Solid(Accent);
         counter.CornerRadius=new CornerRadius(Desk.Data.SimpleFrames?6:2);
         badge.FontFamily=new FontFamily(Desk.Data.SimpleFrames?"Segoe UI":"Consolas");
-        badge.Text=Model.Loading?"…":!String.IsNullOrEmpty(Model.Filter)?visible.Count+"/"+Model.Paths.Count:Model.Paths.Count.ToString(Desk.Data.SimpleFrames?"0":"00");
-        counter.ToolTip=String.IsNullOrEmpty(Model.Filter)?Model.Paths.Count+" 个项目":"只显示"+Model.Filter+"，右键可取消筛选";
+        badge.Text=Model.Loading?"…":HasFrameQuery||!String.IsNullOrEmpty(Model.Filter)?visible.Count+"/"+Model.Paths.Count:Model.Paths.Count.ToString(Desk.Data.SimpleFrames?"0":"00");
+        counter.ToolTip=HasFrameQuery?"此框内匹配 "+visible.Count+" 个项目":String.IsNullOrEmpty(Model.Filter)?Model.Paths.Count+" 个项目":"只显示"+Model.Filter+"，右键可取消筛选";
         chevron.Content=Art.Icon(Folded?12:13,LabelColor,15);chevron.ToolTip=Folded?"展开":transient?"固定展开":"收起";
         divider.Margin=new Thickness(14,Bar-1,14,0);
         divider.Visibility=Folded||Borderless?Visibility.Collapsed:Visibility.Visible;
@@ -258,8 +253,8 @@ internal sealed partial class Frame:Window {
     }
     void Responsive(){
         if(Loose)return;
-        search.Visibility=Desk.Data.SearchButton&&Width>=221?Visibility.Visible:Visibility.Collapsed;
-        counter.Visibility=Width>=192?Visibility.Visible:Visibility.Collapsed;
+        search.Visibility=FrameSearching||Desk.Data.SearchButton&&Width>=221?Visibility.Visible:Visibility.Collapsed;
+        counter.Visibility=Width>=(FrameSearching?307:192)?Visibility.Visible:Visibility.Collapsed;
         extras.Visibility=Width>=175?Visibility.Visible:Visibility.Collapsed;
     }
     void UpdateThumb(){
@@ -270,14 +265,18 @@ internal sealed partial class Frame:Window {
     }
     public void Toggle(){
         if(Loose)return;
-        Desk.Snapshot();transient=false;Model.Fold=!Model.Fold;Build();Desk.Changed();
+        if(FrameSearching){ToggleFrameSearch();if(Model.Fold)return;}
+        PrepareHoverToggle();
+        Desk.Snapshot();transient=false;Model.Fold=!Model.Fold;Build();Desk.ReflowDesktop();Desk.Changed();
     }
     void Fit(){
         var area=SystemParameters.WorkArea;
+        if(Placed){FitColumn();return;}
         if(Loose){
             Left=area.Left+8;Top=area.Top+6;
             double rows=Math.Max(1,Math.Floor((area.Height-6)/Row));
-            Width=Math.Min(area.Width-8,LeftWidth(area.Height));
+            int remaining=Desk.Data.Loose.Count-(Excluded==null?0:Excluded.Count);
+            Width=Math.Min(area.Width-8,Math.Ceiling(Math.Min(4,Math.Max(1,Math.Ceiling(remaining/rows)))*Column)+1);
             Height=Math.Min(area.Height-6,rows*Row);
             return;
         }
@@ -289,9 +288,9 @@ internal sealed partial class Frame:Window {
     }
     void LayoutItems(){
         if(Loose){
-            int rows=(int)Math.Floor(Height/Row);
+            int rows=(int)Math.Floor((Height+.001)/Row);
             var numCols=Math.Max(1,(int)Math.Round(Width/Column));
-            int totalRows=Math.Max(rows,(int)Math.Ceiling(Desk.Data.Loose.Count/(double)numCols));
+            int totalRows=Math.Max(rows,(int)Math.Ceiling(visible.Count/(double)numCols));
             tiles.Orientation=Orientation.Vertical;tiles.Height=totalRows*Row;tiles.Width=Width;
             tiles.ItemWidth=Column;tiles.ItemHeight=Row;tiles.HorizontalAlignment=HorizontalAlignment.Left;
             viewer.Margin=new Thickness(0);
@@ -327,18 +326,20 @@ internal sealed partial class Frame:Window {
         pager.Children.Add(prev);pager.Children.Add(label);pager.Children.Add(next);
     }
     public void Build(){
-        if(!Loose&&!Desk.Data.Hover)transient=false;
+        if(!Loose){PrepareHoverBuild();PrepareFrameSearch();}
         if(!Loose&&!Desk.Testing){
             if(Model.Recent)Activity.Tick();
             if(Model.Map&&!Folded&&(Model.Rev==0||Model.Reload!=DateTime.MaxValue))Desk.Soon();
         }
-        Fit();if(Desk.Testing){Left=-16000;Top=-16000;}Title=Loose?"VesperfoldIcons":"Vesperfold · "+Model.Caption;
-        visible=Loose?Catalog.OrderedLoose():Folded&&String.IsNullOrEmpty(Model.Filter)?Model.Paths.ToList():Catalog.Ordered(Model,Model.Paths);
+        Fit();if(!Loose)FitHover();
+        if(Desk.Testing){Left=-16000;Top=-16000;}Title=Loose?"VesperfoldIcons":"Vesperfold · "+Model.Caption;
+        visible=Loose?DesktopPaths():Folded&&String.IsNullOrEmpty(Model.Filter)?Model.Paths.ToList():Catalog.Ordered(Model,FramePaths());
         selected.IntersectWith(visible);
         if(!Loose)Header();
         viewer.Visibility=rail.Visibility=Folded?Visibility.Collapsed:Visibility.Visible;
         pager.Visibility=Visibility.Collapsed;
         iconEpoch++;pendingImages.Clear();tiles.Children.Clear();if(Folded)return;
+        if(Placed){BuildColumn();return;}
         Paging();
         var shown=Loose?visible:visible.Skip(page*PageSize).Take(PageSize);
         string last=null;
@@ -354,15 +355,15 @@ internal sealed partial class Frame:Window {
             tiles.Children.Add(Tile(p));
         }
         if(visible.Count==0&&!Loose){
-            string msg=Model.Loading?"正在读取…":Model.Error.Length>0?Model.Error:!String.IsNullOrEmpty(Model.Filter)?"没有匹配项，点此清除筛选":
+            string msg=Model.Loading?"正在读取…":Model.Error.Length>0?Model.Error:HasFrameQuery?"没有匹配项，点此清空搜索":!String.IsNullOrEmpty(Model.Filter)?"没有匹配项，点此清除筛选":
                 Model.Map?"文件夹为空":Model.Recent?"暂无最近文档":ClearPanel?"拖到标题栏添加":Model.Frequent?"拖入项目或从 Vesperfold 打开应用":"拖入文件或快捷方式";
             var hint=Text(msg,11.5,true);hint.Opacity=.94;hint.Height=38;
-            if(Model.Error.Length>0||Model.Filter.Length>0){
-                hint.Cursor=Cursors.Hand;hint.MouseLeftButtonUp+=delegate{if(Model.Error.Length>0)Desk.MapFolder(null,Model);else Change(()=>Model.Filter="");};
+            if(Model.Error.Length>0||HasFrameQuery||Model.Filter.Length>0){
+                hint.Cursor=Cursors.Hand;hint.MouseLeftButtonUp+=delegate{if(Model.Error.Length>0)Desk.MapFolder(null,Model);else if(HasFrameQuery)ClearFrameQuery();else Change(()=>Model.Filter="");};
             }
             tiles.Children.Add(hint);
         }
-        LayoutItems();ScheduleImages();
+        LayoutItems();if(!Loose)LayoutHover();ScheduleImages();
     }
     void PaintTile(Border b){
         var file=b.Tag as string;if(file==null)return;
@@ -424,40 +425,30 @@ internal sealed partial class Frame:Window {
         ToolTipService.SetInitialShowDelay(tile,750);
         tile.MouseEnter+=delegate{PaintTile(tile);};
         tile.MouseLeave+=delegate{PaintTile(tile);};
-        Point start=new Point();bool canDrag=false,collapseOnClick=false;int firstPress=0;
+        var press=new TilePress();
         tile.MouseLeftButtonDown+=(sender,e)=>{
-            e.Handled=true;start=e.GetPosition(this);
-            var mods=Keyboard.Modifiers;collapseOnClick=mods==ModifierKeys.None&&selected.Contains(p)&&selected.Count>1;
-            if(!collapseOnClick)Select(p,mods);
-            bool open=mods==ModifierKeys.None&&SameFile(p,e.ClickCount,e.Timestamp);
-            lastFile=null;firstPress=e.Timestamp;
-            if(open){canDrag=false;selected.Clear();PaintSelection();Desk.Open(p);return;}
-            canDrag=selected.Contains(p)&&tile.CaptureMouse();
+            e.Handled=true;
+            if(press.Down(this,p,e.GetPosition(this),Keyboard.Modifiers,e.ClickCount,e.Timestamp,MenuDismiss.DismissedBy(e))&&
+                !tile.CaptureMouse())press.Cancel();
         };
         tile.MouseLeftButtonUp+=(sender,e)=>{
-            if(canDrag&&Keyboard.Modifiers==ModifierKeys.None&&new Rect(tile.RenderSize).Contains(e.GetPosition(tile))){
-                lastFile=p;lastFileTime=firstPress;
-            }
-            if(canDrag&&collapseOnClick)Select(p,ModifierKeys.None);
-            canDrag=false;tile.ReleaseMouseCapture();e.Handled=true;
+            e.Handled=true;
+            bool open=press.Up(this,p,e.GetPosition(this),Keyboard.Modifiers,
+                tile.IsMouseCaptured&&new Rect(tile.RenderSize).Contains(e.GetPosition(tile)));
+            if(tile.IsMouseCaptured)tile.ReleaseMouseCapture();
+            if(open){selected.Clear();PaintSelection();Desk.Open(p);}
         };
-        tile.LostMouseCapture+=delegate{canDrag=false;};
+        tile.LostMouseCapture+=delegate{press.Cancel();};
         tile.MouseMove+=(sender,e)=>{
-            if(canDrag&&e.LeftButton==MouseButtonState.Pressed&&(e.GetPosition(this)-start).Length>6){
-                canDrag=false;tile.ReleaseMouseCapture();
-                var files=Selection(p);var payload=new DataObject();
-                payload.SetData(DragKey,String.Join("\n",files));
-                var native=files.Where(Desk.Local).ToArray();
-                if(native.Length>0)payload.SetFileDropList(ToFileDrop(native));
-                try{Desk.Guard(()=>Desk.Drag(tile,payload,DragKey,files,Model));}
+            if(press.Held&&e.LeftButton==MouseButtonState.Pressed&&press.StartDrag(e.GetPosition(this))){
+                tile.ReleaseMouseCapture();
+                var files=Selection(p);
+                try{Desk.Guard(()=>Desk.Drag(tile,files,Model,Placed));}
                 finally{selected.Clear();PaintSelection();}
             }
         };
         tile.MouseRightButtonUp+=(sender,e)=>{e.Handled=true;if(!selected.Contains(p))Select(p,ModifierKeys.None);ShowMenu(p);};
         return tile;
-    }
-    static System.Collections.Specialized.StringCollection ToFileDrop(string[] paths){
-        var set=new System.Collections.Specialized.StringCollection();set.AddRange(paths);return set;
     }
     void AbortTracking(){
         if(rescue!=null)rescue.Stop();
@@ -543,16 +534,17 @@ internal sealed partial class Frame:Window {
         tracking=Desk.Busy=false;ReleaseMouseCapture();
         if(moved){CancelGesture();SaveBounds();}
         else if(!resizing)EndGesture(at,e.Timestamp,Keyboard.Modifiers==ModifierKeys.None,true);
-        else CancelGesture();
+        else{resizing=false;CancelGesture();}
         e.Handled=true;
     }
     void SaveBounds(){
         if(resizing){ApplySize();resizing=false;}
         if(Loose||Locked)return;
+        if(SaveHoverBounds()){Desk.ReflowDesktop();return;}
         Model.X=Desk.PX(Left);Model.Y=Desk.PX(Top);Model.W=Desk.PX(Width);
         if(!Folded)Model.H=Desk.PX(Height);
         Fit();Model.X=Desk.PX(Left);Model.Y=Desk.PX(Top);Model.W=Desk.PX(Width);if(!Folded)Model.H=Desk.PX(Height);
-        Plate();LayoutItems();Desk.Changed();
+        Plate();LayoutItems();Desk.ReflowDesktop();Desk.Changed();
     }
     internal void DropFeedback(bool active){
         if(Loose||dropHighlight==active)return;
@@ -562,36 +554,7 @@ internal sealed partial class Frame:Window {
             Plate();return;
         }
         if(!Borderless)plate.BorderBrush=Art.Solid(Rim);
-        if(ClearPanel)header.Background=Art.Tint("#254941",218);
+        if(ClearPanel){header.Background=Art.Tint("#254941",218);if(dragSurface&&!Folded)plate.Background=Art.Tint(Accent,26);}
         else plate.Background=Art.Tint(LightGlass?"#D5EAE5":"#16363F",Math.Min(226,Model.Alpha+72));
-    }
-    void Over(object s,DragEventArgs e){
-        bool valid=e.Data.GetDataPresent(DragKey)||e.Data.GetDataPresent(DataFormats.FileDrop);
-        e.Effects=!valid||(!Loose&&Model.Recent)?DragDropEffects.None:e.AllowedEffects&(DragDropEffects.Link|DragDropEffects.Copy);
-        if((e.Effects&DragDropEffects.Link)!=0&&(Loose||!Model.Map))e.Effects=DragDropEffects.Link;
-        else if((e.Effects&DragDropEffects.Copy)!=0)e.Effects=DragDropEffects.Copy;
-        DropFeedback(e.Effects!=DragDropEffects.None);
-        if(e.GetPosition(this).Y>ActualHeight-22)viewer.ScrollToVerticalOffset(viewer.VerticalOffset+10);
-        if(e.GetPosition(this).Y<Bar+8)viewer.ScrollToVerticalOffset(viewer.VerticalOffset-10);
-        e.Handled=true;
-    }
-    void Dropped(object s,DragEventArgs e){
-        Over(s,e);DropFeedback(false);
-        if(e.Effects==DragDropEffects.None)return;
-        string hit=null;bool after=false;
-        foreach(FrameworkElement t in tiles.Children){
-            if(!(t.Tag is string)||!new Rect(t.RenderSize).Contains(e.GetPosition(t)))continue;
-            hit=(string)t.Tag;
-            var local=e.GetPosition(t);
-            after=(Loose||ListMode)?local.Y>t.ActualHeight/2:local.X>t.ActualWidth/2;
-            break;
-        }
-        string[] items=null;
-        if(e.Data.GetDataPresent(DragKey)){
-            var value=e.Data.GetData(DragKey) as string;
-            if(value!=null)items=value.Split('\n').Where(p=>Desk.Searchable().Contains(p,StringComparer.OrdinalIgnoreCase)).ToArray();
-        }else if(e.Data.GetDataPresent(DataFormats.FileDrop))items=e.Data.GetData(DataFormats.FileDrop) as string[];
-        if(items==null||items.Length==0)return;
-        Desk.Guard(()=>Desk.DropAt(items,Model,hit,after));selected.Clear();PaintSelection();
     }
 }

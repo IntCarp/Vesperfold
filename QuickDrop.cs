@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
@@ -12,7 +12,7 @@ internal sealed class QuickDrop : Window
 {
     enum Target { Desktop, Create, Pin }
     readonly string[] paths;
-    readonly string format, payload;
+    readonly string format;
     readonly bool canReturn, preview;
     readonly Box pinnedBox;
     bool executed;
@@ -25,7 +25,6 @@ internal sealed class QuickDrop : Window
         this.format = format;
         this.canReturn = canReturn;
         this.preview = preview;
-        payload = String.Join("\n", this.paths);
         if (canPin && Desk.Data != null)
             pinnedBox = Desk.Data.Boxes.FirstOrDefault(b => b.Frequent);
 
@@ -108,8 +107,7 @@ internal sealed class QuickDrop : Window
         if (effect == DragDropEffects.None) return effect;
         try
         {
-            if (data.GetDataPresent(format,false) &&
-                String.Equals(payload,data.GetData(format,false) as string,StringComparison.Ordinal)) return effect;
+            if (format==IconDrag.Format && Desk.Dragging!=null && Desk.Dragging.Matches(data)) return effect;
         }
         catch (Exception) { } // The source can cancel before the data is available.
         return DragDropEffects.None;

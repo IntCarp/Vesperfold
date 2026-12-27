@@ -2,6 +2,7 @@
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using System.Windows.Input;
 using System.Linq;
@@ -49,7 +50,12 @@ internal sealed class Hub {
     static readonly string[] pages={"我的桌面","一键整理","布局备份","偏好设置"};
     static readonly int[] marks={38,22,8,23};
     public static void Open(int n){
-        if(current!=null){current.Page(n);current.w.Activate();return;}
+        if(current!=null){
+            if(current.w.WindowState==WindowState.Minimized)current.w.WindowState=WindowState.Normal;
+            current.Page(n);
+            current.w.Activate();
+            return;
+        }
         // Preferences are live. Leave frames enabled so users can try a
         // gesture beside the settings window, even with frame-only selected.
         var next=new Hub(n,Desk.Testing);
@@ -70,6 +76,7 @@ internal sealed class Hub {
         w=Art.Dialog("Vesperfold  ·  整理中心",(int)wide,preview);w.SizeToContent=SizeToContent.Manual;
         w.Height=high;
         page=initial;Shell();
+        w.PreviewMouseLeftButtonDown+=Drag;
         w.PreviewKeyDown+=(s,e)=>{
             if(Keyboard.Modifiers!=ModifierKeys.Control)return;
             if(e.Key>=Key.D1&&e.Key<=Key.D4){Page((int)e.Key-(int)Key.D1);e.Handled=true;}
@@ -79,7 +86,26 @@ internal sealed class Hub {
     }
     void NewBox(){int before=Desk.Data.Boxes.Count;Desk.Guard(Desk.Add);if(Desk.Data.Boxes.Count>before){Page(0);scroller.ScrollToEnd();}}
     void Wallpaper(){w.Close();Desk.WallpaperOnly();}
-    void Drag(object s,MouseButtonEventArgs e){if(!preview&&e.LeftButton==MouseButtonState.Pressed)w.DragMove();}
+    // Use one handler for every page. A click may start on a nested text or
+    // geometry inside a button, so inspect its parents up to the window.
+    internal static bool CanDrag(Window owner,DependencyObject node){
+        while(node!=null){
+            if(node==owner)return true;
+            if(node is ButtonBase||node is TextBoxBase||node is PasswordBox||node is Selector||
+                node is ScrollBar||node is Thumb||node is Track||node is RangeBase||node is MenuBase||
+                node is MenuItem||node is System.Windows.Documents.Hyperlink)return false;
+            var child=node as FrameworkContentElement;
+            node=child!=null?child.Parent:node is Visual?VisualTreeHelper.GetParent(node):LogicalTreeHelper.GetParent(node);
+        }
+        return false;
+    }
+    void Drag(object sender,MouseButtonEventArgs e){
+        if(preview||e.Handled||e.ChangedButton!=MouseButton.Left||e.LeftButton!=MouseButtonState.Pressed||
+            !CanDrag(w,e.OriginalSource as DependencyObject))return;
+        e.Handled=true;
+        // WPF delegates window movement to Windows, including cross-monitor DPI.
+        if(Mouse.LeftButton==MouseButtonState.Pressed&&w.IsVisible)w.DragMove();
+    }
     void Theme(bool light){
         if(Art.Day==light)return;
         var offset=scroller.VerticalOffset;
@@ -94,11 +120,16 @@ internal sealed class Hub {
         var host=Art.GridOf(narrow?64:190,-1);
         if(factor<1)host.LayoutTransform=new ScaleTransform(factor,factor);
         var rail=new DockPanel{Margin=new Thickness(narrow?9:15,20,narrow?9:15,17)};
-        var shellSide=Art.Put(host,new Border{Background=Art.Solid(Art.Side),Child=rail,CornerRadius=new CornerRadius(16,0,0,16),
+        Art.Put(host,new Border{Background=Art.Solid(Art.Side),Child=rail,CornerRadius=new CornerRadius(16,0,0,16),
             BorderBrush=Art.Solid(Art.Line),BorderThickness=new Thickness(0,0,1,0)},0);
-        shellSide.MouseLeftButtonDown+=Drag;
+        var grip=new Border{Height=4,Width=44,Background=Art.Tint(Art.Muted,94),CornerRadius=new CornerRadius(2),
+            HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Top,
+            Margin=new Thickness(0,8,0,0),Cursor=Cursors.SizeAll,ToolTip="按住拖动整理中心"};
+        grip.MouseEnter+=delegate{grip.Background=Art.Solid(Art.Mint);};
+        grip.MouseLeave+=delegate{grip.Background=Art.Tint(Art.Muted,94);};
+        Grid.SetColumnSpan(grip,2);Panel.SetZIndex(grip,2);host.Children.Add(grip);
         var brand=Art.GridOf(narrow?-1:41,-1);
-        brand.Height=42;brand.Margin=new Thickness(narrow?0:3,0,0,27);
+        brand.Cursor=Cursors.SizeAll;brand.Height=42;brand.Margin=new Thickness(narrow?0:3,0,0,27);
         var logo=Art.Put(brand,Brand.Mark(34,true),0);
         if(narrow){Grid.SetColumnSpan(logo,2);logo.ToolTip="Vesperfold";}
         else{
@@ -122,8 +153,8 @@ internal sealed class Hub {
         var content=Art.Put(host,new DockPanel{Margin=new Thickness(narrow?17:24,20,narrow?13:20,17)},1);
         workspace=content;footer=null;
         var bar=Art.GridOf(-1,0,0,0);
-        bar.Margin=new Thickness(0,0,4,18);bar.Height=42;bar.Background=Brushes.Transparent;bar.MouseLeftButtonDown+=Drag;
-        headline=Art.Put(bar,Art.Text(pages[page],22,Art.Ink,true),0);
+        bar.Margin=new Thickness(0,0,4,18);bar.Height=42;bar.Background=Brushes.Transparent;
+        headline=Art.Put(bar,Art.Text(pages[page],22,Art.Ink,true),0);headline.Cursor=Cursors.SizeAll;
         var search=Art.Put(bar,Art.Button("搜索",()=>Do(Desk.Search),false,15),1);
         search.Background=Art.Solid(Art.Surface);search.Margin=new Thickness(0,0,9,0);search.Height=35;
         search.ToolTip="搜索桌面和本机  Ctrl+F";
@@ -406,8 +437,8 @@ internal sealed class Hub {
         experience.Children.Add(Dialogs.Row("锁定所有位置和尺寸",Switch(data.Locked,v=>{data.Locked=v;refresh();})));
         experience.Children.Add(Dialogs.Row("靠近其他框时吸附",Switch(data.Snap,v=>{data.Snap=v;Desk.Changed();})));
         experience.Children.Add(Dialogs.Row("悬停展开，移开后收起",Switch(data.Hover,v=>{data.Hover=v;refresh();})));
-        experience.Children.Add(Dialogs.Row("在标题栏显示搜索按钮",Switch(data.SearchButton,v=>{data.SearchButton=v;refresh();})));
-        experience.Children.Add(Dialogs.Row("拖动时显示投放栏",Switch(data.DropBar,v=>{data.DropBar=v;Desk.Changed();}),"松开鼠标或按 Esc 后隐藏"));
+        experience.Children.Add(Dialogs.Row("在标题栏显示搜索按钮",Switch(data.SearchButton,v=>{data.SearchButton=v;refresh();}),"只在当前整理框中搜索，按 Esc 退出"));
+        experience.Children.Add(Dialogs.Row("拖动时显示投放栏",Switch(data.DropBar,v=>{data.DropBar=v;Desk.Changed();}),"可以直接拖到其他框或桌面空白处。按 Esc 取消拖动"));
         var style=Section("桌面图标");
         style.Children.Add(Dialogs.Row("由 Vesperfold 排列桌面图标",Switch(data.Managed,v=>{data.Managed=v;refresh();}),"关闭时显示 Windows 原生图标，整理框仍可使用"));
         style.Children.Add(Dialogs.Row("桌面图标大小",Dialogs.Segment(new[]{"小","中","大"},data.DesktopSize,v=>{data.DesktopSize=v;refresh();})));
@@ -418,6 +449,8 @@ internal sealed class Hub {
         var direction=Art.Put(sort,Btn(data.DesktopDesc?"降序":"升序",()=>{Desk.Snapshot();data.DesktopDesc=!data.DesktopDesc;refresh();}),2);
         direction.Height=28;direction.IsEnabled=data.DesktopSort!=0;
         style.Children.Add(Dialogs.Row("左侧图标排序",sort,"排序时将系统图标排在前面"));
+        if(data.Managed&&data.Spots.Count>0)
+            style.Children.Add(Dialogs.Row("自由摆放的图标",Btn("收回左侧",Desk.GatherIcons),data.Spots.Count+" 个图标按桌面落点摆放。收回后可撤销。"));
         style.Children.Add(Dialogs.Row("显示快捷方式箭头",Switch(data.Arrows,v=>{data.Arrows=v;refresh();})));
         style.Children.Add(Dialogs.Row("精简快捷方式名称",Switch(data.ShortLabels,v=>{data.ShortLabels=v;refresh();}),"仅改变显示，保留磁盘上的原名"));
         style.Children.Add(Dialogs.Row("收录公共桌面的文件夹",Switch(data.PublicFolders,v=>{data.PublicFolders=v;Desk.Reconcile();refresh();}),"关闭后保留已添加的项目，停止自动收录新文件夹"));

@@ -44,7 +44,7 @@ internal static class SelfTest {
     }
     static void Visuals(List<Frame> windows){
         var models=Desk.Data.Boxes;
-        Check(windows.Count==models.Count+(Desk.Data.Managed?1:0),"frame count "+windows.Count);
+        Check(windows.Count==models.Count+(Desk.Data.Managed?1:0)+windows.Count(x=>x.Placed),"frame count "+windows.Count);
         Check(Desk.All().Distinct(StringComparer.OrdinalIgnoreCase).Count()==Desk.All().Count(),"unique desktop references "+Desk.All().Count());
         int id=0;
         foreach(var f in windows){
@@ -167,6 +167,17 @@ internal static class SelfTest {
                 Check(menu.DesiredSize.Width>185&&menu.DesiredSize.Height<=SystemParameters.WorkArea.Height,"menu size "+mode);
                 frame.Close();
                 var sample=new Box{Name="本机",W=Desk.PX(260),H=Desk.PX(178),Glyph=6,Tint=0,Items=new List<string>{Desk.Bin,Desk.Computer}};
+                examples.SearchButton=true;
+                var filterBox=new Box{Name="创作资料",List=true,Glyph=3,Tint=1,W=Desk.PX(332),H=Desk.PX(183),
+                    Items=new List<string>{"春季企划.docx","展览海报.png","春季插画.psd","参考清单.txt","春季配色.pdf","春季速写.jpg"}};
+                var filter=new Frame(filterBox);
+                filter.Build();filter.Show();Pump();
+                Click(filter,Children<Button>(filter).Single(b=>(b.ToolTip as string)=="在此框内搜索"));
+                var query=Children<TextBox>(filter).Single(t=>(t.Tag as string)=="FrameSearch");
+                query.Text="春季";
+                Snap(filter,"frame-search"+mode);
+                Check(Children<TextBlock>(filter).Any(t=>t.Text=="4/6")&&filterBox.Items.Count==6,"inline search count and unchanged model "+mode);
+                filter.Close();examples.SearchButton=false;
                 var f=new Frame(sample);
                 f.Build();f.Show();Snap(f,"group"+mode);
                 sample.ClearPanel=sample.Borderless=1;sample.Items.Clear();f.Build();Pump();
@@ -223,7 +234,13 @@ internal static class SelfTest {
                 Desk.MeterSamples.Add(new MachineSample{At=new DateTime(2026,1,1,14,32,0).AddSeconds(i*2),
                     Cpu=18+wave*8+pulse*7,Memory=44+wave*1.1,MemoryUsed=(14.08+wave*.35)*1073741824d,MemoryTotal=32*1073741824d,
                     Gpu=26+pulse*8+wave*10,Down=(4+wave*2+pulse)*1048576,Up=(320+pulse*150)*1024,
-                    ReadRate=(16+8*pulse)*1048576,WriteRate=(7+5*wave)*1048576,DiskFree=223*1073741824d,DiskTotal=512*1073741824d,Drive="C:"});
+                    ReadRate=(16+8*pulse)*1048576,WriteRate=(7+5*wave)*1048576,DiskFree=223*1073741824d,DiskTotal=512*1073741824d,Drive="C:",
+                    CpuTemperature=54+4*wave,GpuTemperature=47+3*pulse});
+                var data=Desk.MeterSamples[i];
+                data.Volumes.Add("C:",new VolumeSample{DiskFree=data.DiskFree,DiskTotal=data.DiskTotal,
+                    ReadRate=data.ReadRate*.65,WriteRate=data.WriteRate*.3});
+                data.Volumes.Add("F:",new VolumeSample{DiskFree=418*1073741824d,DiskTotal=1024*1073741824d,
+                    ReadRate=data.ReadRate*.35,WriteRate=data.WriteRate*.7});
             }
             var mw=new MeterWindow(true);
             mw.Apply(m);mw.Show();var image=Snap(mw,"meter-compact");
@@ -238,6 +255,14 @@ internal static class SelfTest {
             Check(mw.ActualHeight<=34,"collapsed monitor hides rows");mw.Close();
             m.Fold=false;m.Borderless=false;m.ClearPanel=false;m.Compact=true;
             Screen(MeterPanel.Preview(),"meter-settings");Screen(MeterPanel.Preview(424,470),"meter-small");
+            bool savedTheme=Art.Day;
+            m.Mask=255;m.Drives="CF";m.Borderless=true;m.UseAccent=false;
+            try{
+                foreach(bool day in new[]{true,false}){
+                    Art.SetDay(day);
+                    Screen(MeterPanel.Preview(),day?"meter-disks-day":"meter-disks-night");
+                }
+            }finally{Art.SetDay(savedTheme);m.Mask=63;m.Drives="";m.Borderless=false;m.UseAccent=true;}
             var f=new Frame(b);f.Build();f.Show();
             foreach(int mode in new[]{0,1,2,3}){
                 b.Borderless=mode&1;b.ClearPanel=mode>>1;b.UseAccent=1;f.Build();
@@ -440,7 +465,7 @@ internal static class SelfTest {
         Desk.ToggleLive(false);Desk.ToggleLive(true);
         var freq=Desk.Data.Boxes.Single(b=>b.Frequent);
         var recent=Desk.Data.Boxes.Single(b=>b.Recent);
-        Screen(new QuickDrop(new[]{source,second},"Vesperfold.LocalItems.3",true,true,true),"quick-drop");
+        Screen(new QuickDrop(new[]{source,second},IconDrag.Format,true,true,true),"quick-drop");
         Activity.Record(second);Desk.RefreshActivity();
         Check(recent.Paths.Contains(second),"recent document");
         Activity.Exclude(recent,second);Desk.RefreshActivity();

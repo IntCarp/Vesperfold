@@ -6,6 +6,7 @@ using System.Windows;
 using System.Windows.Threading;
 using System.Windows.Interop;
 using System.Windows.Controls;
+using System.Windows.Input;
 using MousePoint=DesktopActions.Point;
 
 // Compile beside the application but enter only via GestureCheck. No desktop
@@ -233,6 +234,56 @@ internal sealed partial class Frame {
         BeginGesture(p,t,n,true);
         EndGesture(p,t+5,true,head);
     }
+    // Replay the same state changes used by a real tile. No mouse capture, OLE
+    // session or file launch is performed by this check.
+    void CheckTilePress(){
+        var first=visible[0];var other=visible[1];
+        var down=At((Border)tiles.Children[0],this);
+        var edge=down+new Vector(6,0);var away=down+new Vector(6,2);
+        var press=new TilePress();
+        const ModifierKeys none=ModifierKeys.None;
+        selected.Clear();lastFile=null;
+        CheckClick(press.Down(this,first,down,none,1,100,false)&&!press.Up(this,first,down,none,true)&&lastFile==first,
+            "single release primes only the selected file");
+        CheckClick(press.Down(this,first,down,none,2,120,false)&&press.Held&&lastFile==null&&selected.Contains(first),
+            "second file press stays available for dragging");
+        CheckClick(!press.StartDrag(edge)&&press.StartDrag(away)&&!press.StartDrag(away)&&!press.Held,
+            "drag starts once strictly past six DIP");
+        CheckClick(!press.Up(this,first,down,none,true)&&lastFile==null,
+            "second press dragged out and back cannot launch or prime a file");
+        press.Down(this,first,down,none,1,200,false);press.Up(this,first,down,none,true);
+        press.Down(this,first,down,none,2,220,false);
+        CheckClick(press.Up(this,first,down,none,true)&&!press.Up(this,first,down,none,true)&&lastFile==null,
+            "ordinary double click opens once on second release");
+        press.Down(this,first,down,none,1,300,true);
+        CheckClick(!press.Up(this,first,down,none,true)&&lastFile==null,"click dismissing menu cannot prime a file");
+        press.Down(this,first,down,none,2,320,false);
+        CheckClick(!press.Up(this,first,down,none,true),"next click after dismissing menu cannot launch a file");
+        press.Down(this,first,down,none,2,340,true);
+        CheckClick(!press.Up(this,first,down,none,true)&&lastFile==null,"dismissal cannot finish an older file pair");
+        press.Down(this,first,down,none,1,400,false);press.Up(this,first,down,none,true);
+        press.Down(this,first,down,none,2,420,false);press.Cancel();
+        CheckClick(!press.Held&&!press.Up(this,first,down,none,true)&&lastFile==null,"capture loss cancels opening");
+        press.Down(this,first,down,none,1,500,false);
+        CheckClick(!press.Up(this,first,down,none,false)&&lastFile==null,"release beyond tile ignored");
+        press.Down(this,first,down,none,1,600,false);
+        CheckClick(!press.Up(this,first,away,none,true)&&lastFile==null,"coalesced motion cannot count as a click");
+        press.Down(this,first,down,none,1,700,false);
+        CheckClick(!press.Up(this,first,down,ModifierKeys.Shift,true)&&lastFile==null,"modifier before release cancels pairing");
+        press.Down(this,other,down,ModifierKeys.Control,1,800,false);
+        CheckClick(!press.Up(this,other,down,none,true)&&selected.Count==2&&lastFile==null,
+            "Ctrl selection survives early modifier release without priming a file");
+        CheckClick(press.Down(this,first,down,ModifierKeys.Alt,1,900,false)&&press.StartDrag(away)&&
+            Selection(first).SequenceEqual(new[]{first,other}),"Alt held before dragging keeps all selected files in order");
+        press.Down(this,first,down,none,1,1000,false);
+        CheckClick(press.StartDrag(away)&&selected.Count==2,"plain drag also preserves multi-selection");
+        press.Down(this,first,down,none,1,1100,false);
+        CheckClick(!press.Up(this,first,down,none,true)&&selected.SetEquals(new[]{first}),
+            "simple click still collapses a multi-selection on release");
+        press.Down(this,other,down,ModifierKeys.Alt,1,1200,false);
+        CheckClick(press.StartDrag(away)&&selected.SetEquals(new[]{other}),"Alt drag on unselected file targets that file");
+        selected.Clear();lastFile=null;
+    }
     internal void CheckFrameClicks(){
         DisplayForTest();
         Point head=At(title,this),body=new Point(ActualWidth-47,ActualHeight-60);
@@ -325,5 +376,6 @@ internal sealed partial class Frame {
         Build();GestureCheck.Flush();UpdateLayout();
         CheckClick(pager.IsVisible&&GestureZone(At(pager,this))==Zone.Control&&
             handle.IsVisible&&GestureZone(At(handle,this))==Zone.Control,"page navigation and scrollbar are excluded");
+        CheckTilePress();
     }
 }

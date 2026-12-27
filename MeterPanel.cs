@@ -20,7 +20,12 @@ internal sealed class MeterPanel
     readonly Grid surface = new Grid(), ink = new Grid();
     readonly Border plate = new Border{Margin=new Thickness(2),CornerRadius=new CornerRadius(7)};
     readonly Grid caption = Art.GridOf(24,-1,0,22,22);
-    readonly Button[] metrics = new Button[6];
+    readonly Button[] metrics = new Button[8];
+    readonly WrapPanel disks = new WrapPanel{Margin=new Thickness(-3,0,-3,1)};
+    readonly TextBlock diskHint=Art.Text("",11.5,Art.Muted);
+    readonly TextBlock thermalHint=Art.Text("",11.5,Art.Muted);
+    readonly string diskChoices;
+    string renderedDrives;
     readonly TextBlock count = Lab.Mono("",12,Art.Mint,true);
     readonly TextBlock size = Lab.Mono("",11.5,Art.Muted);
     readonly TextBlock status = Art.Text("",12,Art.Muted);
@@ -33,7 +38,7 @@ internal sealed class MeterPanel
     readonly TextBlock location = Art.Text("",12,Art.Muted);
     readonly TextBlock passNote = Art.Text("",11.5,Art.Muted);
     readonly TextBlock hint = Art.Text("",12,Art.Muted);
-    readonly string[] labels={"CPU","内存","GPU","网络收发","磁盘读写","系统盘空间"};
+    readonly string[] labels={"CPU","内存","GPU","网络收发","磁盘读写","可用空间","CPU 温度","GPU 温度"};
     CheckBox display;
     Button reset,fold;
     Slider opacity;
@@ -67,6 +72,7 @@ internal sealed class MeterPanel
         preview=test;
         draft=Desk.Data.Monitor.Copy();
         draft.Normalize();
+        diskChoices=test?"CDEF":MeterDisks.Available();
         var work=SystemParameters.WorkArea;
         double w=Math.Min(width>0?width:900,work.Width);
         double h=Math.Min(height>0?height:616,work.Height);
@@ -245,14 +251,21 @@ internal sealed class MeterPanel
         var badge=new StackPanel{Orientation=Orientation.Horizontal};
         minimum.Margin=new Thickness(0,0,13,0);badge.Children.Add(minimum);badge.Children.Add(count);
         Section("01","监控项目",badge);
-        var grid=new UniformGrid{Rows=2,Columns=3,Margin=new Thickness(-3,0,-3,0)};
-        for(int i=0;i<6;i++){
+        var grid=new UniformGrid{Rows=2,Columns=4,Margin=new Thickness(-3,0,-3,0)};
+        for(int i=0;i<metrics.Length;i++){
             int id=i;
             var button=metrics[i]=Art.Button("",()=>Choose(id));
             button.Height=31;button.Margin=new Thickness(3);button.Padding=new Thickness(3,0,3,0);button.BorderThickness=new Thickness(1);
             grid.Children.Add(button);
         }
         controls.Children.Add(grid);
+        thermalHint.Margin=new Thickness(0,3,0,4);
+        thermalHint.TextWrapping=TextWrapping.Wrap;
+        controls.Children.Add(thermalHint);
+        controls.Children.Add(new TextBlock{Text="监控磁盘  ·  可多选",FontSize=12.5,FontWeight=FontWeights.SemiBold,
+            Foreground=Art.Solid(Art.Ink),Margin=new Thickness(0,6,0,2)});
+        controls.Children.Add(disks);
+        diskHint.TextWrapping=TextWrapping.Wrap;diskHint.Margin=new Thickness(0,0,0,5);controls.Children.Add(diskHint);
         var periods=new[]{1,2,5};
         controls.Children.Add(Dialogs.Row("刷新间隔",Dialogs.Segment(new[]{"1 秒","2 秒","5 秒"},Array.IndexOf(periods,draft.Period),i=>{draft.Period=periods[i];Redraw();})));
         Section("02","外观",Dialogs.Segment(new[]{"紧凑","详细"},draft.Compact?0:1,i=>{draft.Compact=i==0;Redraw();}));
@@ -265,7 +278,6 @@ internal sealed class MeterPanel
         Section("03","桌面交互");
         Pair(Desk.Data.Locked?"全局已锁定":"锁定位置",Desk.Data.Locked||draft.Locked,on=>{draft.Locked=on;Redraw();},
             "鼠标穿透",draft.ClickThrough,on=>{draft.ClickThrough=on;Redraw();},!Desk.Data.Locked);
-        passNote.Text="穿透后鼠标可直接操作壁纸，可从托盘重新打开监控设置。";
         passNote.TextWrapping=TextWrapping.Wrap;passNote.Margin=new Thickness(0,1,0,7);controls.Children.Add(passNote);
         var pos=Art.GridOf(-1,0);
         Art.Put(pos,location,0);
@@ -277,11 +289,68 @@ internal sealed class MeterPanel
     {
         int next=draft.Mask^(1<<i);
         if(next==0){minimum.Foreground=Art.Solid(Lab.Orange);return;}
+        if((draft.Mask&48)!=0)draft.DiskSelection=draft.Mask&48;
         draft.Mask=next;minimum.Foreground=Art.Solid(Art.Muted);
         Redraw();
     }
+    void SelectDisk(string key)
+    {
+        int diskMask=draft.Mask&48;
+        if(key=="off"){
+            if(diskMask!=0)draft.DiskSelection=diskMask;
+            if((draft.Mask&~48)==0){
+                // With only disk metrics remaining, removing them should never
+                // quietly subscribe to a different sensor.
+                draft.Enabled=false;display.IsChecked=false;
+                Redraw();return;
+            }
+            draft.Mask&=~48;
+        }else{
+            bool wasOff=diskMask==0;
+            if(wasOff)draft.Mask|=draft.DiskSelection;
+            if(key=="")draft.Drives="";
+            else if(wasOff)draft.Drives=key;
+            else if(draft.Drives.Contains(key)){
+                if(draft.Drives.Length==1){SelectDisk("off");return;}
+                draft.Drives=draft.Drives.Replace(key,"");
+            }else draft.Drives=MeterDisks.Normalize(draft.Drives+key);
+        }
+        minimum.Foreground=Art.Solid(Art.Muted);
+        Redraw();
+    }
+    void DiskButton(string key,string text,bool on,string help)
+    {
+        var b=Art.Button(text,()=>SelectDisk(key));
+        b.Height=28;b.MinWidth=42;b.Padding=new Thickness(8,0,8,0);
+        b.Margin=new Thickness(3);b.BorderThickness=new Thickness(1);
+        b.Background=Art.Solid(on?Art.Selected:Art.Surface);
+        b.Foreground=Art.Solid(on?Art.Mint:Art.Muted);
+        b.BorderBrush=Art.Solid(on?(Art.Day?"#67AA96":"#507F71"):Art.Line);
+        b.ToolTip=help;
+        AutomationProperties.SetName(b,text+(on?" 已选":" 未选"));
+        disks.Children.Add(b);
+    }
+    void DrawDisks()
+    {
+        bool active=(draft.Mask&48)!=0;
+        diskHint.Text=!active?"磁盘采样已关闭。选择盘符可重新开启。":
+            !draft.Enabled&&(draft.Mask&~48)==0?"当前只有磁盘项目，已关闭整个组件。重新显示时保留选择。":draft.Drives.Length==0?
+            "总览显示合计读写和系统盘空间。选盘后按盘分行显示。":"再点一次取消选择。取消最后一个盘会关闭磁盘监控。";
+        string key=(active?"on":"off")+draft.Drives;
+        if(renderedDrives==key)return;
+        renderedDrives=key;
+        disks.Children.Clear();
+        DiskButton("","总览",active&&draft.Drives.Length==0,"合计读写速度，显示系统盘可用空间");
+        foreach(char c in MeterDisks.Normalize(diskChoices+draft.Drives)){
+            bool present=diskChoices.IndexOf(c)>=0;
+            DiskButton(c.ToString(),c+":"+(present?"":" 离线"),active&&draft.Drives.IndexOf(c)>=0,
+                present?"单独显示 "+c+": 盘的已选指标":"磁盘离线，重新连接后恢复");
+        }
+        DiskButton("off","关闭磁盘",!active,"停止读取磁盘速度和空间，保留盘符选择");
+    }
     void DrawSelections()
     {
+        DrawDisks();
         if(renderedMask==draft.Mask)return;
         renderedMask=draft.Mask;
         int selected=0;
@@ -297,7 +366,11 @@ internal sealed class MeterPanel
             row.Children.Add(label);button.Content=row;
             AutomationProperties.SetName(button,labels[i]+(on?" 已选":" 未选"));
         }
-        count.Text=selected.ToString("00")+" / 06";
+        count.Text=selected.ToString("00")+" / 08";
+        thermalHint.Visibility=(draft.Mask&192)==0?Visibility.Collapsed:Visibility.Visible;
+        thermalHint.Text=((draft.Mask&64)!=0?"CPU 需要本机提供温度传感器。":"")+
+            ((draft.Mask&128)!=0?"GPU 优先读取 NVIDIA 驱动。":"")+
+            "无读数时显示 —，支持 HWiNFO 共享内存或 LibreHardwareMonitor。";
     }
     void Redraw()
     {
@@ -306,6 +379,9 @@ internal sealed class MeterPanel
         alphaText.Text=draft.ClearPanel?"0 %":Math.Round(draft.Alpha*100/255.0)+" %";
         opacity.IsEnabled=!draft.ClearPanel;opacity.Opacity=draft.ClearPanel?.38:1;
         passNote.Foreground=Art.Solid(draft.ClickThrough?Lab.Orange:Art.Muted);
+        passNote.Text=draft.ExpandedHeight>SystemParameters.WorkArea.Height?
+            (draft.ClickThrough?"监控超出工作区。请先关闭鼠标穿透以使用滚轮，或减少显示项目。":"监控超出工作区，可用滚轮查看下方指标。"):
+            "穿透后鼠标可直接操作壁纸，可从托盘重新打开监控设置。";
         reset.IsEnabled=draft.Positioned&&!draft.Locked&&!Desk.Data.Locked;
         location.Text=draft.Positioned?"手动定位   "+draft.X+" , "+draft.Y:"自动定位";
         fold.Content=draft.Fold?"展开并恢复采集":"收起并暂停采集";
@@ -320,7 +396,7 @@ internal sealed class MeterPanel
         frequency.Text=draft.Fold?"已暂停":draft.Period+" S";
         view.Visibility=draft.Fold?Visibility.Collapsed:Visibility.Visible;
         view.Margin=new Thickness(10,draft.Compact?26:35,10,0);
-        view.Height=MonitorView.BodyHeight(draft.Mask,draft.Compact);
+        view.Height=MonitorView.BodyHeight(draft.Mask,draft.Compact,draft.Drives);
         MonitorView.PaintSurface(draft,plate,ink,caption,view);
         UpdateValues();
     }
@@ -333,6 +409,6 @@ internal sealed class MeterPanel
         time.Text=last==null?"-- : -- : --":last.At.ToString("HH:mm:ss");
         sampleNote.Text=last==null?"关闭或收起监控时停止采集。横线表示暂无读数。":
             "关闭或收起监控时停止采集。新增项目在保存后生效。";
-        if(!draft.Fold)view.Render(samples,draft.Mask,draft.Compact);
+        if(!draft.Fold)view.Render(samples,draft.Mask,draft.Compact,draft.Drives);
     }
 }

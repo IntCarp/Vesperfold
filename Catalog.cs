@@ -184,6 +184,13 @@ internal static partial class Desk {
                 changed=true;
             }
         }
+        for(int i=d.Spots.Count-1;i>=0;i--){
+            var spot=d.Spots[i];
+            if(spot==null||String.IsNullOrEmpty(spot.File))continue;
+            if(!Eq(spot.File,before)&&!spot.File.StartsWith(before+"\\",StringComparison.OrdinalIgnoreCase))continue;
+            if(after==null)d.Spots.RemoveAt(i);else spot.File=after+spot.File.Substring(before.Length);
+            changed=true;
+        }
         if(after!=null)foreach(var b in d.Boxes.Where(z=>z.Map).ToArray()){
             if(Eq(b.Source,before)||b.Source.StartsWith(before+"\\",StringComparison.OrdinalIgnoreCase)){
                 if(d==Data)Unwatch(b);

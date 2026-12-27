@@ -94,10 +94,48 @@ internal sealed partial class Frame {
             unchecked((uint)(time-lastFileTime))<=(uint)Forms.SystemInformation.DoubleClickTime;
     }
 
+    // A second press may be the start of a drag. Open only after a clean
+    // release on the same tile. Keep the state inline in the tile's handlers.
+    struct TilePress {
+        Point start;
+        int stamp;
+        bool held,plain,second,group;
+        const double DragDistanceSquared=6*6;
+        public bool Held {get{return held;}}
+
+        public bool Down(Frame frame,string file,Point at,ModifierKeys mods,int count,int time,bool dismissed){
+            start=at;stamp=time;
+            plain=!dismissed&&mods==ModifierKeys.None;
+            second=plain&&frame.SameFile(file,count,time);
+            frame.lastFile=null;
+            // Alt requests export to Explorer and should keep a multi-selection.
+            group=(mods==ModifierKeys.None||mods==ModifierKeys.Alt)&&
+                frame.selected.Count>1&&frame.selected.Contains(file);
+            if(!group)frame.Select(file,mods);
+            held=frame.selected.Contains(file);
+            return held;
+        }
+        public void Cancel(){held=false;}
+        public bool StartDrag(Point at){
+            if(!held||(at-start).LengthSquared<=DragDistanceSquared)return false;
+            held=false;return true;
+        }
+        public bool Up(Frame frame,string file,Point at,ModifierKeys mods,bool inside){
+            bool click=held&&plain&&inside&&mods==ModifierKeys.None&&(at-start).LengthSquared<=DragDistanceSquared;
+            held=false;
+            if(!click)return false;
+            if(second)return true;
+            frame.lastFile=file;frame.lastFileTime=stamp;
+            if(group)frame.Select(file,ModifierKeys.None);
+            return false;
+        }
+    }
+
     // A frame can contain arbitrary tile subtrees, disabled buttons and custom
     // scroll controls. Whitelist the header/background after excluding them.
     internal Zone GestureZone(Point p){
         if(p.X<0||p.Y<0||p.X>=ActualWidth||p.Y>=ActualHeight)return Zone.Outside;
+        if(hoverClip!=null&&!hoverClip.Rect.Contains(p))return Zone.Outside;
         var item=InputHitTest(p) as DependencyObject;
         while(item!=null&&item!=this){
             if(item==grip||item==rail||item==pager||item is ButtonBase||item is Thumb)return Zone.Control;
@@ -107,14 +145,13 @@ internal sealed partial class Frame {
             var content=item as FrameworkContentElement;
             item=content!=null?content.Parent:VisualTreeHelper.GetParent(item);
         }
-        if(!Loose&&(p.Y<Bar||Folded))return Zone.Control;
-        return Zone.Body;
+        return InBody(p)?Zone.Body:Zone.Control;
     }
     internal Zone TransparentZone(int x,int y){
         if(Loose||!ClearPanel||Folded||!IsVisible||WindowState==WindowState.Minimized)return Zone.Outside;
         Point p=PointFromScreen(new Point(x,y));
-        // Ignore the cut corners and top edge. Visible title controls use WPF.
-        if(p.X<3||p.X>=ActualWidth-3||p.Y<Bar||p.Y>=ActualHeight-3)return Zone.Outside;
+        // The title stays beneath the content on an upward hover expansion.
+        if(!OverTransparentBody(p))return Zone.Outside;
         return GestureZone(p);
     }
     internal void CancelGesture(){
@@ -122,8 +159,7 @@ internal sealed partial class Frame {
         if(singleHeader!=null)singleHeader.Stop();
     }
     internal void HideOnDesktop(){
-        delay.Stop();closing.Stop();CancelGesture();Hide();
-        if(transient){transient=false;Build();}
+        CancelGesture();Hide();CancelHover();
     }
     static MousePoint DevicePoint(Point p){return new MousePoint(Desk.PX(p.X),Desk.PX(p.Y));}
     static bool IsClick(Zone zone){return zone==Zone.Header||zone==Zone.Body;}
@@ -131,7 +167,7 @@ internal sealed partial class Frame {
         if(!plain||!Desk.AllowsGesture(!Loose)){CancelGesture();return;}
         var zone=GestureZone(p);
         if(!IsClick(zone)){CancelGesture();return;}
-        if(zone==Zone.Header){delay.Stop();closing.Stop();}
+        if(zone==Zone.Header)HoldPreview();
         if(clicks==null)clicks=new DesktopActions.Gesture();
         if(count<=1)clicks.Clear(); // Unrelated WPF clicks invalidate the first click.
         if(singleHeader!=null)singleHeader.Stop();
@@ -171,6 +207,7 @@ internal sealed partial class Frame {
     }
     void WatchGestures(){
         PreviewMouseDown+=(s,e)=>{
+            if(MenuDismiss.DismissedBy(e)){lastFile=null;CancelGesture();return;}
             if(e.ChangedButton!=MouseButton.Left||e.ClickCount!=2)lastFile=null;
             if(e.ChangedButton!=MouseButton.Left){CancelGesture();return;}
             if(!Desk.Data.Dbl)return;

@@ -7,6 +7,7 @@ using System.Xml.Serialization;
 public class Layout {
     [XmlElement("Box")] public List<Box> Boxes = new List<Box>();
     [XmlArrayItem("Item")] public List<string> Loose = new List<string>();
+    [XmlElement("Spot")] public List<DesktopSpot> Spots=new List<DesktopSpot>();
     [XmlAttribute] public bool Managed=true;
     [XmlAttribute] public bool Locked,Hover,Auto,Dbl,Arrows,SearchButton,Blur;
     [XmlAttribute] public int DblScope; // 0 desktop, 1 frames, 2 both
