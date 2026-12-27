@@ -1,10 +1,13 @@
 ﻿[CmdletBinding()]
-param([string]$Destination = $PSScriptRoot)
+param([string]$Destination)
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$target=(Resolve-Path -LiteralPath $Destination).Path
 $project=(Resolve-Path -LiteralPath $PSScriptRoot).Path
+# Windows PowerShell 5.1 can bind parameter defaults before PSScriptRoot
+# becomes available when launched via powershell.exe -File.
+if([string]::IsNullOrWhiteSpace($Destination)){$Destination=$project}
+$target=(Resolve-Path -LiteralPath $Destination).Path
 $spec=[IO.File]::ReadAllText((Join-Path $project 'build.ps1'))
 $modules=@([regex]::Matches($spec,"'([A-Za-z0-9]+\.cs)'")|ForEach-Object {$_.Groups[1].Value})
 if($modules.Count -lt 30 -or $modules -notcontains 'Desk.cs' -or $modules -notcontains 'Brand.cs'){throw '找不到完整的源码清单'}
