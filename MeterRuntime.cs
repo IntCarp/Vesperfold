@@ -248,7 +248,7 @@ internal static partial class Desk {
     }
     static void RefreshUsage(){
         SyncSampling();Activity.Tick();Soon();
-        if(Actions!=null)Actions.EnableDoubleClick(!lockedSession&&!sleeping&&Data.Dbl);
+        SyncDoubleClick();
     }
     static void Receive(MachineSample s){
         if(!LiveSourcesAllowed||samplingMask==0||!Data.Monitor.Enabled||Data.Monitor.Fold||meter==null)return;

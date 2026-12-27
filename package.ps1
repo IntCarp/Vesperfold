@@ -26,4 +26,4 @@ function Write-VesperfoldPackage([string]$title,[string[]]$entries){
     Get-Item -LiteralPath $outFile |Select-Object Name,Length
 }
 Write-VesperfoldPackage 'Vesperfold-便携版.zip' @('Vesperfold.exe','使用说明.txt')
-Write-VesperfoldPackage 'Vesperfold-源码.zip' ($modules+@('Vesperfold.ico','Vesperfold.png','Tests/InteractionCheck.cs','Tests/verify-ui.ps1','Tests/ThemeLifetime.cs','Tests/verify-themes.ps1','Tests/MonitorCheck.cs','Tests/verify-monitor.ps1','Tests/AggregateLab.cs','Tests/verify-telemetry.ps1','build.ps1','package.ps1','verify-frames.ps1','使用说明.txt','开发说明.md'))
+Write-VesperfoldPackage 'Vesperfold-源码.zip' ($modules+@('Vesperfold.ico','Vesperfold.png','Tests/InteractionCheck.cs','Tests/verify-ui.ps1','Tests/GestureCheck.cs','Tests/verify-gesture.ps1','Tests/ThemeLifetime.cs','Tests/verify-themes.ps1','Tests/MonitorCheck.cs','Tests/verify-monitor.ps1','Tests/AggregateLab.cs','Tests/verify-telemetry.ps1','build.ps1','package.ps1','verify-frames.ps1','使用说明.txt','开发说明.md'))

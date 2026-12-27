@@ -35,14 +35,28 @@ internal sealed class Hub {
     readonly double factor;
     ScrollViewer scroller;
     TextBlock headline;
+    Button wallpaperAction;
+    static string WallpaperLabel {get{return Desk.WallpaperActive?"恢复桌面图标":"只看壁纸";}}
+    public static void DesktopChanged(){
+        if(current==null||current.wallpaperAction==null)return;
+        var b=current.wallpaperAction;
+        b.Content=current.NavContent(WallpaperLabel,27,false);
+        b.ToolTip=WallpaperLabel;
+        System.Windows.Automation.AutomationProperties.SetName(b,WallpaperLabel);
+    }
     int page;
     bool full;
     static readonly string[] pages={"我的桌面","一键整理","布局备份","偏好设置"};
     static readonly int[] marks={38,22,8,23};
     public static void Open(int n){
         if(current!=null){current.Page(n);current.w.Activate();return;}
-        current=new Hub(n,false);
-        try{current.w.ShowDialog();}finally{current=null;}
+        // Preferences are live. Leave frames enabled so users can try a
+        // gesture beside the settings window, even with frame-only selected.
+        var next=new Hub(n,Desk.Testing);
+        current=next;
+        next.w.Closed+=delegate{if(current==next)current=null;};
+        try{next.w.Show();}
+        catch{current=null;throw;}
     }
     public static Window Preview(int n,double width=0,double height=0){return new Hub(n,true,width,height).w;}
     Hub(int initial,bool test,double width=0,double height=0){
@@ -95,7 +109,8 @@ internal sealed class Hub {
         var tools=new StackPanel();
         DockPanel.SetDock(tools,Dock.Bottom);rail.Children.Add(tools);
         tools.Children.Add(NavAction("系统监控",32,()=>Do(MeterPanel.Open)));
-        tools.Children.Add(NavAction("只看壁纸",27,Wallpaper));
+        wallpaperAction=NavAction(WallpaperLabel,27,Wallpaper);
+        tools.Children.Add(wallpaperAction);
         tools.Children.Add(new Border{Height=1,Background=Art.Solid(Art.Line),Margin=new Thickness(4,12,4,14)});
         if(narrow)tools.Children.Add(NavAction(Art.Day?"切换到黑夜":"切换到白天",Art.Day?35:34,()=>Theme(!Art.Day)));
         else tools.Children.Add(ThemeChoice());
@@ -343,9 +358,37 @@ internal sealed class Hub {
         }
         if(entries.Length>0)main.Children.Add(Btn("打开备份文件夹",()=>Desk.Open(Desk.BackupFolder),false,3));
     }
+    void DesktopGestures(Layout data){
+        var section=Section("桌面手势");
+        var toggle=Switch(data.Dbl,enabled=>Desk.SetDoubleClick(enabled,data.DblScope));
+        toggle.Content=Art.Text(data.Dbl?"已开启":"已关闭",12,data.Dbl?Art.Mint:Art.Muted);
+        System.Windows.Automation.AutomationProperties.SetName(toggle,"双击隐藏图标");
+        section.Children.Add(Dialogs.Row("双击隐藏图标",toggle,"隐藏后，双击桌面空白处即可恢复。"));
+
+        // Selecting the range while disabled must not turn on desktop input.
+        string[] names={"桌面空白处","整理框","两者都可以"};
+        string[] hints={"仅双击桌面空白处时隐藏","让桌面空白处的双击留给交互壁纸","双击桌面空白处或整理框均可隐藏"};
+        var options=Art.GridOf(119,96,119);
+        for(int i=0;i<names.Length;i++){
+            int scope=i;
+            bool active=scope==data.DblScope;
+            var button=Art.Put(options,Btn(names[i],()=>Desk.SetDoubleClick(data.Dbl,scope),active,active?18:-1),i);
+            button.Height=32;button.Padding=new Thickness(4,2,4,2);
+            if(!active){button.Background=Brushes.Transparent;button.Foreground=Art.Solid(Art.Muted);}
+            button.ToolTip=hints[i];
+            System.Windows.Automation.AutomationProperties.SetName(button,"双击范围 "+names[i]+(active?"，已选":""));
+        }
+        var selector=new Border{Background=Art.Solid(Art.Soft),CornerRadius=new CornerRadius(11),
+            Padding=new Thickness(3),Child=options};
+        section.Children.Add(Dialogs.Row("双击范围",selector));
+        var help=Art.Text("选择整理框时，可双击标题栏或框内空白处。双击文件仍会打开文件。",12,Art.Muted);
+        help.TextWrapping=TextWrapping.Wrap;help.Margin=new Thickness(0,2,0,0);
+        section.Children.Add(help);
+    }
     void Settings(){
         var data=Desk.Data;
         Action refresh=()=>{Desk.Changed();Desk.Refresh();};
+        DesktopGestures(data);
         var theme=Section("视觉偏好");
         theme.Children.Add(Dialogs.Row("界面模式",ThemeChoice(),"白天和黑夜模式会应用到窗口、整理框和菜单"));
         theme.Children.Add(Dialogs.Row("简洁整理框",Switch(data.SimpleFrames,v=>{data.SimpleFrames=v;refresh();}),"保留透明背景，隐藏切角和状态刻度"));
@@ -379,7 +422,6 @@ internal sealed class Hub {
         style.Children.Add(Dialogs.Row("精简快捷方式名称",Switch(data.ShortLabels,v=>{data.ShortLabels=v;refresh();}),"仅改变显示，保留磁盘上的原名"));
         style.Children.Add(Dialogs.Row("收录公共桌面的文件夹",Switch(data.PublicFolders,v=>{data.PublicFolders=v;Desk.Reconcile();refresh();}),"关闭后保留已添加的项目，停止自动收录新文件夹"));
         var access=Section("快捷操作");
-        access.Children.Add(Dialogs.Row("双击空白桌面切换只看壁纸",Switch(data.Dbl,v=>{if(Desk.Actions!=null)Desk.Actions.EnableDoubleClick(v);data.Dbl=v;Desk.Changed();}),"使用双击交互壁纸时建议保持关闭"));
         var hk=Art.GridOf(160,72,64);
         var text=Art.Put(hk,new TextBox{Text=String.IsNullOrEmpty(data.Hotkey)?"Ctrl+Alt+Q":data.Hotkey,Height=31,ToolTip="例如 Ctrl+Alt+Q"},0);
         Action<string> bind=value=>{if(Desk.Actions!=null&&!Desk.Actions.SetHotkey(value)){Desk.Warn(Desk.Actions.HotkeyError);return;}data.Hotkey=value;Desk.Changed();};

@@ -37,6 +37,7 @@ internal static class NativeLayer
     [DllImport("user32")] static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32")] static extern bool IsIconic(IntPtr h);
     [DllImport("user32")] static extern IntPtr GetWindow(IntPtr h, int command);
+    [DllImport("user32")] static extern IntPtr GetAncestor(IntPtr h, uint kind);
     [DllImport("user32")] static extern IntPtr GetShellWindow();
     [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr previous, string cls, string title);
     [DllImport("user32")] static extern int GetWindowLongW(IntPtr h, int key);
@@ -198,6 +199,94 @@ internal static class NativeLayer
     [DllImport("user32")] static extern bool GetWindowRect(IntPtr hwnd,out ScreenRect rect);
     [DllImport("user32",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h,System.Text.StringBuilder name,int length);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h,int attr,out int result,int size);
+
+    static bool Worker(IntPtr window)
+    {
+        var name = new System.Text.StringBuilder(32);
+        return GetClassName(window,name,name.Capacity)==7 && name.ToString()=="WorkerW";
+    }
+
+    // In the older shell arrangement a wallpaper WorkerW can be a top-level
+    // sibling behind the DefView host. Never accept an arbitrary WorkerW in front.
+    static bool BehindDesktop(IntPtr window, IntPtr host)
+    {
+        if (!Worker(window)) return false;
+        for (int i=0; i<64 && host!=None; i++)
+        {
+            host=GetWindow(host,2); // GW_HWNDNEXT
+            if (host==window) return true;
+        }
+        return false;
+    }
+
+    static bool WallpaperOwner(uint pid)
+    {
+        // Reached only for a child of an authenticated Explorer desktop, never
+        // a standalone editor, tray window or another foreground application.
+        if (pid==0 || pid>Int32.MaxValue) return false;
+        var helper=FindWindowEx(None,None,"WPEEventWindow",null);
+        if (ProcessOf(helper)!=pid && ProcessOf(FindWindowEx(None,None,"WPETrayWindow",null))!=pid) return false;
+        try
+        {
+            using (var process=Process.GetProcessById((int)pid))
+            {
+                var name=process.ProcessName;
+                return String.Equals(name,"wallpaper64",StringComparison.OrdinalIgnoreCase) ||
+                       String.Equals(name,"wallpaper32",StringComparison.OrdinalIgnoreCase);
+            }
+        }
+        catch (ArgumentException) { return false; }
+        catch (InvalidOperationException) { return false; }
+        catch (System.ComponentModel.Win32Exception) { return false; }
+    }
+
+    // Reject unrelated windows before resolving the desktop. A visible native
+    // list still requires a separate accessibility check for the actual icon.
+    internal static bool DesktopPoint(IntPtr hit, int x, int y, out bool nativeList)
+    {
+        nativeList=false;
+        if (hit==None || !IsWindowVisible(hit)) return false;
+        IntPtr shell=GetShellWindow(), root=GetAncestor(hit,2); // GA_ROOT
+        if (shell==None || root==None) return false;
+        uint explorer=ProcessOf(shell);
+        if (explorer==0 || ProcessOf(root)!=explorer || (root!=shell && !Worker(root))) return false;
+        IntPtr view, host=Desktop(out view);
+        if (host==None || !IsWindowVisible(host) || shell!=lastShell) return false;
+        IntPtr list=FindWindowEx(view,None,"SysListView32",null);
+        if (list==None || ProcessOf(list)!=explorer) return false;
+        if (IsWindowVisible(list))
+        {
+            nativeList=hit==list;
+            return nativeList;
+        }
+        if (hit==host || hit==view || hit==shell) return true;
+        if (root!=shell && root!=host && !BehindDesktop(root,host)) return false;
+
+        // Windows 11 can put the wallpaper in Progman > WorkerW alongside a
+        // layered DefView. Require monitor-sized surfaces all the way up to the
+        // verified desktop, excluding small helpers and foreign child windows.
+        var area=System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point(x,y)).Bounds;
+        if (!area.Contains(x,y)) return false;
+        uint owner=ProcessOf(hit);
+        if (owner!=explorer && !WallpaperOwner(owner)) return false;
+        for (int i=0; i<12 && hit!=None; i++)
+        {
+            if (hit==host || hit==shell) return true;
+            ScreenRect r;
+            if (!IsWindowVisible(hit) || !GetWindowRect(hit,out r) ||
+                r.Left>area.Left || r.Top>area.Top || r.Right<area.Right || r.Bottom<area.Bottom) return false;
+            uint pid=ProcessOf(hit);
+            if (pid==explorer)
+            {
+                if (!Worker(hit)) return false;
+                owner=explorer;
+            }
+            else if (pid!=owner) return false;
+            if (hit==root) return pid==explorer;
+            hit=GetAncestor(hit,1); // GA_PARENT, never follow an owner popup
+        }
+        return false;
+    }
 
     // Only called for an expanded meter. Skip fully covered desktops without
     // installing any global hooks or enumerating application titles.

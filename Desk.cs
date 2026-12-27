@@ -128,6 +128,7 @@ internal static partial class Desk {
     public static void Normalize(){
         if(Data.Monitor==null)Data.Monitor=new MonitorOptions();
         Data.Monitor.Normalize();
+        Data.DblScope=ValidScope(Data.DblScope);
         Data.DesktopSize=Math.Max(0,Math.Min(2,Data.DesktopSize));
         Data.DesktopSort=Math.Max(0,Math.Min(Catalog.SortNames.Length-1,Data.DesktopSort));
         for(int i=0;i<Data.Boxes.Count;i++)Data.Boxes[i].Normalize(i);
@@ -170,7 +171,13 @@ internal static partial class Desk {
         Data.Lightweight=lightweight;
         foreach(var w in windows)w.Build();
     }
-    public static void Changed(){dirty=true;if(!Testing&&!Closing){Soon();SyncAccent();}}
+    public static void Changed(){
+        dirty=true;
+        if(!Testing&&!Closing){
+            Soon();SyncAccent();
+            if(Actions!=null&&Data.Dbl&&Data.DblScope==FramesOnly&&Actions.DoubleClickActive!=NeedsDesktopInput())SyncDoubleClick();
+        }
+    }
     public static void Snapshot(){
         if(Data==null)return;
         if(undo.Count>=18)undo.RemoveAt(0);
@@ -195,7 +202,7 @@ internal static partial class Desk {
     }
     static void Install(Layout d){
         foreach(var b in Data.Boxes)if(b.Map)Unwatch(b);
-        d.Hotkey=Data.Hotkey;d.Dbl=Data.Dbl;d.Lightweight=Data.Lightweight;d.Day=Data.Day;
+        d.Hotkey=Data.Hotkey;d.Dbl=Data.Dbl;d.DblScope=Data.DblScope;d.Lightweight=Data.Lightweight;d.Day=Data.Day;
         Data=d;Reconcile();Refresh();Save();
     }
     public static bool Restore(string path){
@@ -357,23 +364,31 @@ internal static partial class Desk {
     public static void Search(){
         string p=Finder.Search(Searchable().ToArray());if(!String.IsNullOrEmpty(p))Open(p);
     }
-    public static void WallpaperOnly(){
-        if(clean){Toggle();return;}
-        Hidden=clean=true;
+    // Returning from wallpaper-only restores the previous desktop. Explicit
+    // "show frames" always chooses Vesperfold, including from the native desktop.
+    static bool returnToSystem,hiddenByGesture;
+    internal static bool WallpaperActive {get{return clean;}}
+    public static void WallpaperOnly(){SwitchWallpaper(false);}
+    static void SwitchWallpaper(bool gesture){
+        if(clean){SetDesktop(returnToSystem,false,false);return;}
+        returnToSystem=Hidden;
+        SetDesktop(true,true,gesture);
+    }
+    static void SetDesktop(bool hidden,bool wallpaper,bool gesture){
+        Hidden=hidden;clean=wallpaper;hiddenByGesture=wallpaper&&gesture;
+        if(!clean)returnToSystem=false;
+        SyncDoubleClick();hideAttempts=0;Hub.DesktopChanged();
+        if(!Hidden){ShowFrames();return;}
         ApplyMeter();Activity.Tick();
-        if(!Testing)NativeLayer.CoverIcons();
-        foreach(var w in windows)w.Hide();
+        if(!Testing){
+            if(clean)NativeLayer.CoverIcons();
+            else NativeLayer.RestoreIcons();
+        }
+        foreach(var w in windows)w.HideOnDesktop();
+        if(clean)Soon();
     }
-    public static void Reveal(){if(Hidden)Toggle();}
-    public static void Toggle(){
-        clean=false;
-        if(!Hidden){
-            Hidden=true;
-            ApplyMeter();Activity.Tick();
-            if(!Testing)NativeLayer.RestoreIcons();
-            foreach(var w in windows)w.Hide();
-        }else{Hidden=false;ShowFrames();}
-    }
+    public static void Reveal(){if(Hidden)SetDesktop(false,false,false);}
+    public static void Toggle(){SetDesktop(!Hidden,false,false);}
     const string RunKey=@"Software\Microsoft\Windows\CurrentVersion\Run";
     public static bool Startup {
         get{return Registry.GetValue(@"HKEY_CURRENT_USER\"+RunKey,"Vesperfold",null)!=null;}
@@ -388,7 +403,7 @@ internal static partial class Desk {
     public static void FoldAll(bool folded){Snapshot();foreach(var b in Data.Boxes)b.Fold=folded;Refresh();}
     static void Tray(){
         tray=new Forms.NotifyIcon{Icon=System.Drawing.Icon.ExtractAssociatedIcon(Forms.Application.ExecutablePath),Text="Vesperfold  ·  右键打开整理中心",Visible=true};
-        tray.DoubleClick+=delegate{Toggle();};
+        tray.DoubleClick+=delegate{if(clean)WallpaperOnly();else Toggle();};
         var m=new Forms.ContextMenuStrip{ShowImageMargin=false,ShowCheckMargin=true,Font=new System.Drawing.Font("Microsoft YaHei UI",9.5f)};
         Func<string,Action,Forms.ToolStripMenuItem> add=(name,action)=>{
             var i=new Forms.ToolStripMenuItem(name);
@@ -408,6 +423,7 @@ internal static partial class Desk {
         m.Items.Add(new Forms.ToolStripSeparator());
         add("全部收起",()=>FoldAll(true));add("全部展开",()=>FoldAll(false));
         var quiet=add("只看壁纸",WallpaperOnly);
+        var dbl=add("双击隐藏图标",()=>SetDoubleClick(!Data.Dbl,Data.DblScope));
         var toggle=add("显示或隐藏整理框",Toggle);
         m.Items.Add(new Forms.ToolStripSeparator());
         var revert=add("撤销上次布局调整",Undo);
@@ -417,7 +433,8 @@ internal static partial class Desk {
         m.Opening+=delegate{
             system.Checked=Data.Monitor.Enabled;
             system.Text=!Data.Monitor.Enabled?"系统监控…":Hidden?"系统监控 · 已隐藏…":Data.Monitor.Fold?"系统监控 · 已收起…":"系统监控…";
-            quiet.Text=clean?"结束只看壁纸":"只看壁纸";quiet.Checked=clean;
+            quiet.Text=clean?"恢复桌面图标":"只看壁纸";quiet.Checked=clean;
+            dbl.Checked=Data.Dbl;
             toggle.Text=Hidden?"显示整理框":"隐藏整理框，恢复系统图标";
             freq.Checked=Data.Boxes.Any(b=>b.Frequent);recent.Checked=Data.Boxes.Any(b=>b.Recent);
             finder.ShortcutKeyDisplayString=Actions!=null&&Actions.HotkeyActive?Data.Hotkey:"";revert.Enabled=HasUndo;
@@ -462,7 +479,10 @@ internal static partial class Desk {
                 else if(++hideAttempts==2)Notify("系统桌面图标仍然可见，可在设置中关闭桌面图标接管。");
             }
             SourceTick();
-        }else if(clean&&!sleeping&&!lockedSession)NativeLayer.CoverIcons();
+        }else if(clean&&!sleeping&&!lockedSession){
+            if(NativeLayer.CoverIcons())hideAttempts=0;
+            else if(++hideAttempts==2)Notify("系统图标暂时无法隐藏。可在托盘选择“恢复桌面图标”返回原来的桌面。");
+        }
         if(dirty&&DateTime.UtcNow>=saveAfter)Save();
         if(dirty||(!sleeping&&!lockedSession&&(!Hidden||clean)))Schedule(3200);
     }
@@ -484,6 +504,10 @@ internal static partial class Desk {
     }
     static Dictionary<string,Action> commands=new Dictionary<string,Action>{
         {"--toggle",Toggle},{"--wallpaper",WallpaperOnly},{"--exit",Exit},{"--new",Add},{"--search",Search},
+        {"--double-click-desktop",()=>SetDoubleClick(true,DesktopOnly)},
+        {"--double-click-frames",()=>SetDoubleClick(true,FramesOnly)},
+        {"--double-click-both",()=>SetDoubleClick(true,Either)},
+        {"--disable-double-click",()=>SetDoubleClick(false,Data.DblScope)},
         {"--monitor",MeterPanel.Open},{"--enable-monitor",EnableMonitor},{"--pause-monitor",PauseMonitor},
         {"--disable-monitor",()=>{if(Data.Monitor.Enabled)ModifyMonitor(o=>o.Enabled=false);}},
         {"--organize",()=>Hub.Open(1)},{"--settings",()=>Hub.Open(3)},{"--home",()=>Hub.Open(0)}};
@@ -494,8 +518,10 @@ internal static partial class Desk {
             var evt=new EventWaitHandle(false,EventResetMode.AutoReset,SignalName(cmd.Key));signals.Add(evt);
             ThreadPool.RegisterWaitForSingleObject(evt,(o,t)=>Post(()=>Guard(cmd.Value)),null,-1,false);
         }
-        Actions=new DesktopActions(()=>{if(!Busy&&!Closing&&!Hub.Visible)WallpaperOnly();},()=>{if(!Busy&&!Closing)Guard(Search);});
-        StartVisuals();Actions.EnableDoubleClick(!lockedSession&&Data.Dbl);
+        Actions=new DesktopActions(BlankDoubleClick,()=>{if(!Busy&&!Closing)Guard(Search);}){BlankTarget=DesktopTarget};
+        ComponentDispatcher.EnterThreadModal+=ModalInputChanged;
+        ComponentDispatcher.LeaveThreadModal+=ModalInputChanged;
+        StartVisuals();SyncDoubleClick();
         if(!Actions.SetHotkey(Data.Hotkey))Notify(Actions.HotkeyError);
         if(MapEntry.Enabled)try{EnableMapping(true);}catch(Exception e){Notify(e.Message);}
         Activity.RecentChanged+=RefreshActivity;
@@ -541,8 +567,11 @@ internal static partial class Desk {
                 Reconcile();
                 if(Testing){SelfTest.Run(windows);return;}
                 if(cmd=="--pause-monitor"){Data.Monitor.Enabled=true;Data.Monitor.Fold=true;cmd=null;}
+                if(cmd!=null&&(cmd.StartsWith("--double-click-",StringComparison.Ordinal)||cmd=="--disable-double-click")){
+                    commands[cmd]();cmd=null;
+                }
                 Tray();Setup();
-                if(cmd=="--wallpaper"){Hidden=clean=true;NativeLayer.CoverIcons();cmd=null;}
+                if(cmd=="--wallpaper"){WallpaperOnly();cmd=null;}
                 Refresh();
                 if(requestedMap)Post(()=>Guard(()=>ConfirmMap(folder)));
                 app.SessionEnding+=delegate{NativeLayer.RestoreIcons();Save();};
@@ -561,6 +590,8 @@ internal static partial class Desk {
                 foreach(var w in watchers)w.Dispose();
                 foreach(var w in maps.Values)w.Dispose();
                 foreach(var e in signals)e.Dispose();
+                ComponentDispatcher.EnterThreadModal-=ModalInputChanged;
+                ComponentDispatcher.LeaveThreadModal-=ModalInputChanged;
                 if(Actions!=null)Actions.Dispose();
                 if(mapping!=null)mapping.Dispose();
                 if(tray!=null)tray.Dispose();

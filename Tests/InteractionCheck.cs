@@ -10,6 +10,7 @@ using System.Windows.Threading;
 using System.Collections.Generic;
 using System.Threading;
 using System.Windows.Input;
+using System.Windows.Automation;
 internal static class InteractionCheck {
     static int count;
     static void Test(bool pass,string text){
@@ -63,6 +64,73 @@ internal static class InteractionCheck {
         var toggle=AccentSwitch(w);
         toggle.IsChecked=toggle.IsChecked!=true;
         toggle.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent,toggle));Pump(w);
+    }
+    static readonly string[] gestureScopes={"桌面空白处","整理框","两者都可以"};
+    static CheckBox GestureSwitch(Window w){
+        return Elements<CheckBox>(w).Single(c=>AutomationProperties.GetName(c)=="双击隐藏图标");
+    }
+    static void ToggleGesture(Window w){
+        var toggle=GestureSwitch(w);
+        if(!toggle.IsVisible||!toggle.IsEnabled)throw new InvalidOperationException("gesture switch unavailable");
+        // Run the WPF toggle logic, including its checked state transition and routed click.
+        typeof(ToggleButton).GetMethod("OnClick",BindingFlags.Instance|BindingFlags.NonPublic).Invoke(toggle,null);
+        Pump(w);
+    }
+    static Button ScopeButton(Window w,string label){
+        return Elements<Button>(w).Single(b=>AutomationProperties.GetName(b).StartsWith("双击范围 "+label,StringComparison.Ordinal));
+    }
+    static bool GestureState(Window w,bool enabled,int scope){
+        if(Desk.Data.Dbl!=enabled||Desk.Data.DblScope!=scope||GestureSwitch(w).IsChecked!=enabled)return false;
+        if(Desk.AllowsGesture(false)!=(enabled&&scope!=1)||Desk.AllowsGesture(true)!=(enabled&&scope!=0))return false;
+        var title=Elements<TextBlock>(w).Single(t=>t.Text=="双击范围");
+        double right=title.TransformToAncestor(w).TransformBounds(new Rect(title.RenderSize)).Right;
+        for(int i=0;i<gestureScopes.Length;i++){
+            var button=ScopeButton(w,gestureScopes[i]);
+            var bounds=button.TransformToAncestor(w).TransformBounds(new Rect(button.RenderSize));
+            if(!button.IsVisible||!button.IsEnabled||bounds.Width<50||bounds.Left<right-.5||bounds.Right>w.ActualWidth||
+                bounds.Top<0||bounds.Bottom>w.ActualHeight)return false;
+            right=bounds.Right;
+            var label=Elements<TextBlock>(button).Single(t=>t.Text==gestureScopes[i]);
+            var text=label.TransformToAncestor(button).TransformBounds(new Rect(label.RenderSize));
+            var measure=new TextBlock{Text=label.Text,FontFamily=label.FontFamily,FontSize=label.FontSize,FontWeight=label.FontWeight};
+            TextOptions.SetTextFormattingMode(measure,TextOptions.GetTextFormattingMode(label));
+            measure.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
+            if(text.Left<0||text.Right>button.ActualWidth||text.Width+1.5<measure.DesiredSize.Width)return false;
+            if(AutomationProperties.GetName(button).EndsWith("，已选",StringComparison.Ordinal)!=(i==scope)||
+                (button.Background==Art.Solid(Art.Mint))!=(i==scope))return false;
+        }
+        return true;
+    }
+    static void GestureControls(Window hub){
+        var labels=Elements<TextBlock>(hub).Select(t=>t.Text).ToArray();
+        Test(Desk.Testing&&Desk.Actions==null&&labels.Contains("桌面手势")&&labels.Contains("双击范围")&&
+            labels.Count(t=>t=="双击隐藏图标")==1&&!labels.Contains("双击空白桌面切换只看壁纸")&&
+            labels.Any(t=>t.Contains("双击桌面空白处即可恢复"))&&labels.Any(t=>t.Contains("框内空白处")&&t.Contains("双击文件")),
+            "gesture settings explain hiding, restoring and file opening without live input");
+        int original=Desk.Data.DblScope;
+        Test(GestureState(hub,false,original),"gesture off by default with one visible scope");
+        Press(hub,ScopeButton(hub,"整理框"));
+        Test(GestureState(hub,false,1),"preselecting frames keeps gesture disabled");
+        ToggleGesture(hub);
+        Test(GestureState(hub,true,1),"enable double click over frames");
+        Press(hub,ScopeButton(hub,"两者都可以"));
+        Test(GestureState(hub,true,2),"both targets selected in night mode");
+        using(var ms=new MemoryStream()){
+            var serializer=new System.Xml.Serialization.XmlSerializer(typeof(Layout));
+            serializer.Serialize(ms,Desk.Data);ms.Position=0;
+            var saved=(Layout)serializer.Deserialize(ms);
+            Test(saved.Dbl&&saved.DblScope==2,"gesture and selected scope survive in-memory layout round trip");
+        }
+        Press(hub,Tool(hub,"切换到白天"));
+        Test(Art.Day&&GestureState(hub,true,2),"day mode retains gesture and selected scope");
+        Press(hub,ScopeButton(hub,"桌面空白处"));
+        Test(GestureState(hub,true,0),"desktop-only scope selected in day mode");
+        Press(hub,ScopeButton(hub,"整理框"));
+        ToggleGesture(hub);
+        Test(GestureState(hub,false,1),"disabling double click remembers the selected scope");
+        Press(hub,ScopeButton(hub,gestureScopes[original]));
+        Press(hub,Tool(hub,"切换到黑夜"));
+        Test(!Art.Day&&GestureState(hub,false,original)&&Desk.Actions==null,"restore gesture defaults without registering input");
     }
     static void ThemeChanges(Window hub,Frame frame){
         Test(!Desk.Data.Day&&!Art.Day&&!Desk.Data.UseAccent,"night palette and manual border by default");
@@ -302,6 +370,7 @@ internal static class InteractionCheck {
         Press(hub,Tool(hub,"偏好设置"));Test(Elements<TextBlock>(hub).Any(t=>t.Text=="视觉偏好"),"settings tab");
         Test(Elements<TextBlock>(hub).Any(t=>t.Text=="边框跟随 Windows 强调色")&&
             Elements<TextBlock>(hub).Any(t=>t.Text==SystemAccent.Current),"system accent and color swatch are visible");
+        GestureControls(hub);
         ThemeChanges(hub,f);
         Press(hub,Tool(hub,"我的桌面"));
         Press(hub,Elements<Button>(hub).Single(b=>b.Content as string=="自动排布"));
@@ -311,6 +380,9 @@ internal static class InteractionCheck {
         Press(hub,Elements<Button>(hub).Single(b=>b.Content as string=="全部展开"));
         Test(!Desk.Data.Boxes.Any(b=>b.Fold),"expand all");
         Press(hub,Tool(hub,"关闭"));Test(!hub.IsVisible,"close hub");
+        var narrow=Hub.Preview(3,680,480);Preview(narrow);
+        GestureControls(narrow);
+        narrow.Close();
         var editing=Editor.Preview(box);Preview(editing);
         var entry=Elements<TextBox>(editing).First();
         entry.Text="";Pump(editing);

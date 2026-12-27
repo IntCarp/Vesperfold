@@ -73,7 +73,7 @@ internal sealed partial class Frame:Window {
     Border counter;
     Point initial;
     bool tracking,resizing,moved,dropHighlight;
-    DispatcherTimer resizeTimer;
+    DispatcherTimer resizeTimer,rescue;
     double desiredWidth,desiredHeight;
     int page;
     string anchor;
@@ -113,12 +113,12 @@ internal sealed partial class Frame:Window {
             plate.SizeChanged+=delegate{Cut();};
             CreateHeader();
             delay.Interval=TimeSpan.FromMilliseconds(310);
-            delay.Tick+=delegate{delay.Stop();if(Desk.Data.Hover&&IsMouseOver&&Folded&&!Desk.Busy){transient=true;Build();}};
+            delay.Tick+=delegate{delay.Stop();if(Desk.Data.Hover&&IsMouseOver&&Folded&&!Desk.Busy&&!HeaderPending){transient=true;Build();}};
             closing.Interval=TimeSpan.FromMilliseconds(420);
             closing.Tick+=delegate{if(!transient||IsMouseOver){closing.Stop();return;}if(!Desk.Busy){closing.Stop();transient=false;Build();}};
-            MouseEnter+=delegate{closing.Stop();if(Folded&&Desk.Data.Hover)delay.Start();Fade(grip,.9);};
+            MouseEnter+=delegate{closing.Stop();if(Folded&&Desk.Data.Hover&&!HeaderPending)delay.Start();Fade(grip,.9);};
             MouseLeave+=delegate{delay.Stop();if(transient)closing.Start();Fade(grip,ClearPanel ? .44 : 0);};
-            Closed+=delegate{closing.Stop();delay.Stop();if(resizeTimer!=null)resizeTimer.Stop();};
+            Closed+=delegate{closing.Stop();delay.Stop();if(resizeTimer!=null)resizeTimer.Stop();if(rescue!=null)rescue.Stop();};
         }
         viewer.Content=tiles;viewer.VerticalScrollBarVisibility=ScrollBarVisibility.Hidden;viewer.HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled;
         viewer.CanContentScroll=false;viewer.ScrollChanged+=delegate{UpdateThumb();ScheduleImages();};
@@ -150,7 +150,8 @@ internal sealed partial class Frame:Window {
             viewer.ScrollToVerticalOffset(next);e.Handled=true;
         };
         MouseRightButtonUp+=(s,e)=>{if(!e.Handled)ShowMenu(null);e.Handled=true;};
-        MouseMove+=Track;MouseLeftButtonUp+=Finish;LostMouseCapture+=delegate{if(tracking){tracking=Desk.Busy=false;SaveBounds();}};
+        WatchGestures();
+        MouseMove+=Track;MouseLeftButtonUp+=Finish;LostMouseCapture+=delegate{if(tracking)AbortTracking();};
         AllowDrop=true;DragOver+=Over;Drop+=Dropped;
         DragLeave+=delegate{DropFeedback(false);};
     }
@@ -423,15 +424,20 @@ internal sealed partial class Frame:Window {
         ToolTipService.SetInitialShowDelay(tile,750);
         tile.MouseEnter+=delegate{PaintTile(tile);};
         tile.MouseLeave+=delegate{PaintTile(tile);};
-        Point start=new Point();bool canDrag=false,collapseOnClick=false;
+        Point start=new Point();bool canDrag=false,collapseOnClick=false;int firstPress=0;
         tile.MouseLeftButtonDown+=(sender,e)=>{
             e.Handled=true;start=e.GetPosition(this);
             var mods=Keyboard.Modifiers;collapseOnClick=mods==ModifierKeys.None&&selected.Contains(p)&&selected.Count>1;
             if(!collapseOnClick)Select(p,mods);
-            if(e.ClickCount==2&&mods==ModifierKeys.None){canDrag=false;selected.Clear();PaintSelection();Desk.Open(p);return;}
+            bool open=mods==ModifierKeys.None&&SameFile(p,e.ClickCount,e.Timestamp);
+            lastFile=null;firstPress=e.Timestamp;
+            if(open){canDrag=false;selected.Clear();PaintSelection();Desk.Open(p);return;}
             canDrag=selected.Contains(p)&&tile.CaptureMouse();
         };
         tile.MouseLeftButtonUp+=(sender,e)=>{
+            if(canDrag&&Keyboard.Modifiers==ModifierKeys.None&&new Rect(tile.RenderSize).Contains(e.GetPosition(tile))){
+                lastFile=p;lastFileTime=firstPress;
+            }
             if(canDrag&&collapseOnClick)Select(p,ModifierKeys.None);
             canDrag=false;tile.ReleaseMouseCapture();e.Handled=true;
         };
@@ -453,6 +459,12 @@ internal sealed partial class Frame:Window {
     static System.Collections.Specialized.StringCollection ToFileDrop(string[] paths){
         var set=new System.Collections.Specialized.StringCollection();set.AddRange(paths);return set;
     }
+    void AbortTracking(){
+        if(rescue!=null)rescue.Stop();
+        tracking=Desk.Busy=false;CancelGesture();
+        if(IsMouseCaptured)ReleaseMouseCapture();
+        if(moved)SaveBounds();
+    }
     void Start(MouseButtonEventArgs e,bool resize){
         if(Locked&&resize)return;
         var pt=System.Windows.Forms.Cursor.Position;
@@ -461,13 +473,13 @@ internal sealed partial class Frame:Window {
         desiredWidth=width0;desiredHeight=height0;
         tracking=Desk.Busy=CaptureMouse();
         if(tracking){
-            var rescue=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(310)};
-            rescue.Tick+=delegate{
-                if(!tracking){rescue.Stop();return;}
-                if(Mouse.LeftButton==MouseButtonState.Released){
-                    rescue.Stop();tracking=Desk.Busy=false;ReleaseMouseCapture();if(moved)SaveBounds();
-                }
-            };
+            if(rescue==null){
+                rescue=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(310)};
+                rescue.Tick+=delegate{
+                    if(!tracking)rescue.Stop();
+                    else if(Mouse.LeftButton==MouseButtonState.Released)AbortTracking();
+                };
+            }
             rescue.Start();
         }
     }
@@ -507,6 +519,7 @@ internal sealed partial class Frame:Window {
         double dx=(pt.X-initial.X)/Desk.Scale,dy=(pt.Y-initial.Y)/Desk.Scale;
         if(Math.Abs(dx)+Math.Abs(dy)<3&&!moved)return;
         if(!moved&&!Locked)Desk.Snapshot();
+        if(!moved)CancelGesture();
         moved=true;if(Locked)return;
         if(resizing){
             var a=System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point(Desk.PX(Left),Desk.PX(Top))).WorkingArea;
@@ -525,8 +538,12 @@ internal sealed partial class Frame:Window {
     }
     void Finish(object s,MouseButtonEventArgs e){
         if(!tracking)return;
+        var at=e.GetPosition(this);
+        if(rescue!=null)rescue.Stop();
         tracking=Desk.Busy=false;ReleaseMouseCapture();
-        if(moved)SaveBounds();else if(!resizing)Toggle();
+        if(moved){CancelGesture();SaveBounds();}
+        else if(!resizing)EndGesture(at,e.Timestamp,Keyboard.Modifiers==ModifierKeys.None,true);
+        else CancelGesture();
         e.Handled=true;
     }
     void SaveBounds(){

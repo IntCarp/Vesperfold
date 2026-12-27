@@ -9,6 +9,7 @@ public class Layout {
     [XmlArrayItem("Item")] public List<string> Loose = new List<string>();
     [XmlAttribute] public bool Managed=true;
     [XmlAttribute] public bool Locked,Hover,Auto,Dbl,Arrows,SearchButton,Blur;
+    [XmlAttribute] public int DblScope; // 0 desktop, 1 frames, 2 both
     [XmlAttribute] public bool Snap=true,ShortLabels=true;
     [XmlAttribute] public int DesktopSize=2,DesktopSort;
     [XmlAttribute] public bool DesktopDesc,PublicFolders;

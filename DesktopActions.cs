@@ -12,66 +12,56 @@ using Forms = System.Windows.Forms;
 internal sealed class DesktopActions : IDisposable
 {
     readonly Action onBlankDoubleClick, onSearch;
-    readonly DispatcherTimer timer;
+    readonly Dispatcher dispatcher = Dispatcher.CurrentDispatcher;
     readonly Gesture gesture = new Gesture();
-    bool disposed, down;
-    int primary;
-    Receiver receiver;
+    static readonly IntPtr Desktop = new IntPtr(-1);
+    bool disposed;
+    Receiver receiver, mouse;
+    int generation, dx, dy;
     int hotkey;
     uint modifiers, key;
+    Func<int,int,IntPtr> blankTarget;
     public string HotkeyError { get; private set; }
+    internal bool DoubleClickActive { get { return mouse != null; } }
+    internal string DoubleClickError { get; private set; }
+    internal Func<int,int,IntPtr> BlankTarget
+    {
+        get { return blankTarget; }
+        set { if (blankTarget != value) { ResetGesture(); blankTarget = value; } }
+    }
 
     public DesktopActions(Action onBlankDoubleClick, Action onSearch)
     {
         if (onBlankDoubleClick == null || onSearch == null) throw new ArgumentNullException();
         this.onBlankDoubleClick = onBlankDoubleClick;
         this.onSearch = onSearch;
-        timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(15) };
-        timer.Tick += Observe;
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    struct Point { public int X, Y; }
+    internal struct Point
+    {
+        public int X, Y;
+        public Point(int x,int y) { X=x; Y=y; }
+    }
     [DllImport("user32")] static extern int GetSystemMetrics(int index);
     [DllImport("user32")] static extern uint GetDoubleClickTime();
     [DllImport("user32")] static extern short GetAsyncKeyState(int key);
-    [DllImport("user32")] static extern bool GetCursorPos(out Point point);
+    [DllImport("user32")] static extern uint GetMessagePos();
+    [DllImport("user32")] static extern int GetMessageTime();
     [DllImport("user32")] static extern IntPtr WindowFromPoint(Point point);
-    [DllImport("user32")] static extern IntPtr GetShellWindow();
-    [DllImport("user32")] static extern IntPtr GetAncestor(IntPtr h, uint kind);
-    [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
-    [DllImport("user32")] static extern bool IsWindowVisible(IntPtr h);
-    [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr previous, string cls, string name);
     [DllImport("oleacc.dll")] static extern int AccessibleObjectFromPoint(
         Point point, [MarshalAs(UnmanagedType.Interface)] out Accessibility.IAccessible element,
         [MarshalAs(UnmanagedType.Struct)] out object child);
 
     static bool Blank(Point point)
     {
-        IntPtr zero = IntPtr.Zero, hit = WindowFromPoint(point), shell = GetShellWindow();
-        if (hit == zero || shell == zero) return false;
-        uint pid, shellPid;
-        if (GetWindowThreadProcessId(hit, out pid) == 0 ||
-            GetWindowThreadProcessId(shell, out shellPid) == 0 || pid != shellPid) return false;
+        IntPtr hit = WindowFromPoint(point);
+        bool nativeList;
+        if (!NativeLayer.DesktopPoint(hit,point.X,point.Y,out nativeList)) return false;
+        if (!nativeList) return true;
 
-        // Exclude file manager windows and taskbars even though Explorer owns them.
-        IntPtr root = GetAncestor(hit, 2); // GA_ROOT
-        if (root == zero) return false;
-        if (root != shell)
-        {
-            IntPtr w = zero;
-            do { w = FindWindowEx(zero, w, "WorkerW", null); } while (w != zero && w != root);
-            if (w == zero) return false;
-        }
-        IntPtr view = FindWindowEx(root, zero, "SHELLDLL_DefView", null);
-        if (view == zero) return false;
-        IntPtr list = FindWindowEx(view, zero, "SysListView32", null);
-        if (list == zero) return false;
-        if (!IsWindowVisible(list)) return hit == root || hit == view;
-        if (hit != list) return false;
-
-        // A visible SysListView32 contains both empty background and native icons.
-        // Accept only its accessible list surface, never an item or uncertain hit.
+        // A visible Explorer list can have real icons. Reject list items,
+        // unknown providers and windows which changed during the COM call.
         Accessibility.IAccessible element = null;
         object child;
         try
@@ -79,7 +69,7 @@ internal sealed class DesktopActions : IDisposable
             if (AccessibleObjectFromPoint(point, out element, out child) != 0 ||
                 element == null || !(child is int) || (int)child != 0) return false;
             object role = element.get_accRole(0);
-            return role is int && (int)role == 0x21; // ROLE_SYSTEM_LIST, CHILDID_SELF
+            return role is int && (int)role == 0x21 && WindowFromPoint(point)==hit;
         }
         catch (COMException) { return false; }
         catch (InvalidCastException) { return false; }
@@ -87,46 +77,146 @@ internal sealed class DesktopActions : IDisposable
         finally { if (element != null && Marshal.IsComObject(element)) Marshal.ReleaseComObject(element); }
     }
 
-    sealed class Gesture
+    // Coordinates and timestamps are supplied by the message, not measured
+    // after a potentially busy dispatcher or an accessibility query.
+    internal sealed class Gesture
     {
         bool held, first, second;
         Point start;
         int then;
+        IntPtr target;
         public bool Held { get { return held; } }
-        public void Clear() { held = first = second = false; start = new Point(); }
-        public void Expire()
+        public bool Pending { get { return held || first; } }
+        public void Clear()
         {
-            if ((first || held) && unchecked((uint)(Environment.TickCount - then)) > GetDoubleClickTime()) Clear();
+            held = first = second = false;
+            target=IntPtr.Zero; start=new Point(); then=0;
         }
-        public void Press(Point p, int now, uint interval, int dx, int dy)
+        bool Near(Point p, int dx, int dy)
         {
-            second = first && unchecked((uint)(now - then)) <= interval &&
-                     Math.Abs(start.X - p.X) <= dx && Math.Abs(start.Y - p.Y) <= dy;
-            start = p; then = now; held = true; first = false;
+            return Math.Abs((long)start.X-p.X)<=dx && Math.Abs((long)start.Y-p.Y)<=dy;
         }
-        public bool Release(Point p, int now, uint interval, int dx, int dy)
+        public void Move(Point p,int dx,int dy)
         {
-            bool valid = held && unchecked((uint)(now - then)) <= interval &&
-                         Math.Abs(start.X - p.X) <= dx && Math.Abs(start.Y - p.Y) <= dy;
-            bool fire = valid && second;
-            held = second = false;
-            first = valid && !fire;
+            if (Pending && !Near(p,dx,dy)) Clear();
+        }
+        public void Press(Point p,int now,uint interval,int dx,int dy)
+        {
+            Press(p,now,interval,dx,dy,Desktop);
+        }
+        public void Press(Point p,int now,uint interval,int dx,int dy,IntPtr hit)
+        {
+            if (hit==IntPtr.Zero || held) { Clear(); return; }
+            second=first && target==hit && unchecked((uint)(now-then))<=interval && Near(p,dx,dy);
+            start=p; target=hit; then=now; held=true; first=false;
+        }
+        public bool Release(Point p,int now,uint interval,int dx,int dy)
+        {
+            return Release(p,now,interval,dx,dy,Desktop);
+        }
+        public bool Release(Point p,int now,uint interval,int dx,int dy,IntPtr hit)
+        {
+            bool valid=held && target==hit && unchecked((uint)(now-then))<=interval && Near(p,dx,dy);
+            bool fire=valid && second;
+            held=second=false;
+            first=valid && !fire;
             if (!first) Clear();
             return fire;
         }
     }
 
+    const int WM_INPUT=0x00FF;
+    const uint RIDEV_INPUTSINK=0x100, RIDEV_REMOVE=1, RID_INPUT=0x10000003;
+    [StructLayout(LayoutKind.Sequential)]
+    struct RawDevice
+    {
+        public ushort Page, Usage;
+        public uint Flags;
+        public IntPtr Target;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct RawHeader
+    {
+        public uint Type, Size;
+        public IntPtr Device, WParam;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct MousePacket
+    {
+        public RawHeader Header;
+        // RAWMOUSE's button union starts on a DWORD boundary.
+        public ushort Flags, Padding, Buttons, ButtonData;
+        public uint RawButtons;
+        public int LastX, LastY;
+        public uint ExtraInfo;
+    }
+    static readonly uint DeviceSize = (uint)Marshal.SizeOf(typeof(RawDevice));
+    static readonly uint HeaderSize = (uint)Marshal.SizeOf(typeof(RawHeader));
+    static readonly uint PacketSize = (uint)Marshal.SizeOf(typeof(MousePacket));
+    [DllImport("user32", SetLastError=true)] static extern bool RegisterRawInputDevices(
+        ref RawDevice device,uint count,uint size);
+    [DllImport("user32", SetLastError=true)] static extern uint GetRegisteredRawInputDevices(
+        [Out] RawDevice[] devices,ref uint count,uint size);
+    [DllImport("user32")] static extern uint GetRawInputData(
+        IntPtr data,uint command,out MousePacket packet,ref uint size,uint headerSize);
+
+    // One recipient per device class per process. Don't take an existing
+    // registration or remove another component's replacement.
+    static bool OtherMouseReceiver(IntPtr own)
+    {
+        // Start with a real buffer: a null probe itself can report
+        // ERROR_INSUFFICIENT_BUFFER, including during unregistration.
+        uint count=8;
+        var devices=new RawDevice[count];
+        uint found=GetRegisteredRawInputDevices(devices,ref count,DeviceSize);
+        if (found==UInt32.MaxValue && Marshal.GetLastWin32Error()==122 && count>devices.Length)
+        {
+            devices=new RawDevice[count];
+            found=GetRegisteredRawInputDevices(devices,ref count,DeviceSize);
+        }
+        if (found==UInt32.MaxValue) throw new Win32Exception();
+        for (int i=0;i<found;i++)
+            if (devices[i].Page==1 && devices[i].Usage==2 && devices[i].Target!=own) return true;
+        return false;
+    }
+
+    internal void ResetGesture()
+    {
+        unchecked { generation++; }
+        gesture.Clear();
+    }
+
     public bool EnableDoubleClick(bool enabled)
     {
-        if (disposed) return false;
-        timer.Stop(); gesture.Clear();
-        if (enabled)
+        ResetGesture();
+        DoubleClickError=null;
+        if (disposed) { DoubleClickError="Vesperfold 正在退出。"; return false; }
+        if (enabled==DoubleClickActive) return true;
+        // Keep the hotkey receiver independent. Destroying the mouse HWND on
+        // disable also discards input queued for that registration.
+        Receiver sink=mouse;
+        mouse=null;
+        try
         {
-            primary = GetSystemMetrics(23) != 0 ? 2 : 1; // SM_SWAPBUTTON
-            down = GetAsyncKeyState(primary) < 0;
-            timer.Start();
+            if (enabled) sink=new Receiver(this);
+            if (OtherMouseReceiver(sink.Handle))
+            {
+                if (!enabled) return true;
+                DoubleClickError="本程序已有其他鼠标输入接收窗口，无法启用桌面双击。";
+                return false;
+            }
+            var device=new RawDevice { Page=1, Usage=2, Flags=enabled?RIDEV_INPUTSINK:RIDEV_REMOVE,
+                Target=enabled?sink.Handle:IntPtr.Zero };
+            if (!RegisterRawInputDevices(ref device,1,DeviceSize)) throw new Win32Exception();
+            if (enabled) mouse=sink;
+            return true;
         }
-        return true;
+        catch (Win32Exception e)
+        {
+            DoubleClickError=(enabled?"无法启用":"无法注销")+"桌面双击。"+e.Message;
+            return false;
+        }
+        finally { if (sink!=null && mouse==null) sink.DestroyHandle(); }
     }
 
     static bool Modified()
@@ -134,19 +224,50 @@ internal sealed class DesktopActions : IDisposable
         return GetAsyncKeyState(16) < 0 || GetAsyncKeyState(17) < 0 || GetAsyncKeyState(18) < 0
             || GetAsyncKeyState(91) < 0 || GetAsyncKeyState(92) < 0;
     }
-    void Observe(object sender, EventArgs args)
+
+    void Observe(IntPtr data)
     {
-        bool pressed = GetAsyncKeyState(primary) < 0;
-        if (pressed == down) { gesture.Expire(); return; }
-        down = pressed;
-        if (!pressed && !gesture.Held) return;
-        Point p;
-        int now = Environment.TickCount;
-        if (!GetCursorPos(out p) || !Blank(p) || Modified()) { gesture.Clear(); return; }
-        int dx = Math.Max(1, GetSystemMetrics(36) / 2), dy = Math.Max(1, GetSystemMetrics(37) / 2);
-        if (pressed) gesture.Press(p, now, GetDoubleClickTime(), dx, dy);
-        else if (gesture.Release(p, now, GetDoubleClickTime(), dx, dy) && !disposed && timer.IsEnabled)
-            onBlankDoubleClick();
+        MousePacket packet;
+        uint bytes=PacketSize;
+        if (GetRawInputData(data,RID_INPUT,out packet,ref bytes,HeaderSize)!=PacketSize ||
+            packet.Header.Type!=0 || packet.Header.Size!=PacketSize) { gesture.Clear(); return; }
+        int buttons=packet.Buttons;
+        // The common motion-only path does not allocate, enumerate windows,
+        // or dispatch more messages. A drag that returns to its start is invalid.
+        if (buttons==0 && !gesture.Pending) return;
+        uint position=GetMessagePos();
+        var point=new Point(unchecked((short)position),unchecked((short)(position>>16)));
+        if (buttons==0) { gesture.Move(point,dx,dy); return; }
+
+        bool swapped=GetSystemMetrics(23)!=0;
+        bool pressed=buttons==(swapped?4:1);
+        bool released=buttons==(swapped?8:2);
+        if ((!pressed && !released) || (released && !gesture.Held) || Modified() ||
+            GetAsyncKeyState(swapped?1:2)<0 || GetAsyncKeyState(4)<0)
+        { gesture.Clear(); return; }
+
+        int now=GetMessageTime(), epoch=generation;
+        uint interval=GetDoubleClickTime();
+        // The clocks may be quantized slightly differently near a tick boundary.
+        if (unchecked(Environment.TickCount-now)>interval || !Blank(point))
+        { gesture.Clear(); return; }
+        IntPtr hit=blankTarget==null?Desktop:blankTarget(point.X,point.Y);
+        if (!DoubleClickActive || epoch!=generation || hit==IntPtr.Zero) { gesture.Clear(); return; }
+        if (pressed)
+        {
+            dx=Math.Max(1,GetSystemMetrics(36)/2);
+            dy=Math.Max(1,GetSystemMetrics(37)/2);
+            gesture.Press(point,now,interval,dx,dy,hit);
+        }
+        else if (gesture.Release(point,now,interval,dx,dy,hit)) NotifyDoubleClick(epoch);
+    }
+
+    void NotifyDoubleClick(int epoch)
+    {
+        if (dispatcher.HasShutdownStarted) return;
+        dispatcher.BeginInvoke(DispatcherPriority.Input,new Action(delegate {
+            if (DoubleClickActive && !disposed && generation==epoch) onBlankDoubleClick();
+        }));
     }
 
     [DllImport("user32", SetLastError = true)] static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint vk);
@@ -161,10 +282,19 @@ internal sealed class DesktopActions : IDisposable
         }
         protected override void WndProc(ref Forms.Message message)
         {
-            if (message.Msg == 0x312 && owner.hotkey != 0 && message.WParam.ToInt32() == owner.hotkey)
+            if (message.Msg==WM_INPUT && owner.mouse==this)
+            {
+                try { owner.Observe(message.LParam); }
+                catch (Exception) { owner.ResetGesture(); }
+                // DefWindowProc still owns raw input cleanup. No legacy mouse
+                // messages are captured, suppressed or reposted.
+                base.WndProc(ref message);
+                return;
+            }
+            if (message.Msg == 0x312 && owner.receiver==this && owner.hotkey != 0 && message.WParam.ToInt32() == owner.hotkey)
             {
                 int id = owner.hotkey;
-                owner.timer.Dispatcher.BeginInvoke(new Action(delegate {
+                owner.dispatcher.BeginInvoke(new Action(delegate {
                     if (!owner.disposed && owner.hotkey == id) owner.onSearch();
                 }));
                 return;
@@ -293,8 +423,9 @@ internal sealed class DesktopActions : IDisposable
     public void Dispose()
     {
         if (disposed) return;
+        EnableDoubleClick(false);
         disposed = true;
-        timer.Stop(); timer.Tick -= Observe; gesture.Clear();
+        blankTarget=null;
         ReleaseHotkey();
         if (receiver != null) { receiver.DestroyHandle(); receiver = null; }
     }

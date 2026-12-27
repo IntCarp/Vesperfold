@@ -148,6 +148,10 @@ internal static class SelfTest {
                 Screen(Hub.Preview(0),"workspace"+mode);
                 if(light)EditorBounds();
                 Screen(Hub.Preview(3),"settings"+mode);
+                examples.Dbl=true;examples.DblScope=light?2:1;
+                Screen(Hub.Preview(3),"gesture"+mode);
+                Screen(Hub.Preview(3,680,480),"gesture-small"+mode);
+                examples.Dbl=false;examples.DblScope=0;
                 var group=examples.Boxes[5];
                 var draft=new Box{Name=Desk.SuggestedName(),Glyph=6,Tint=0};
                 Screen(Editor.Preview(draft,true),"new"+mode);
