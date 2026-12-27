@@ -54,6 +54,102 @@ internal static class GestureCheck {
         pair.Press(a,12,500,2,2,one);pair.Clear();
         Check(!pair.Release(a,80,500,2,2,one)&&!tap(a,110,one),"reset invalidates an unfinished gesture");
     }
+    // Replay decoded WM_INPUT packets without registering a device or posting
+    // messages. The event and dispatcher clocks deliberately vary independently.
+    sealed class RawReplay {
+        internal readonly DesktopActions.Gesture Pair=new DesktopActions.Gesture();
+        internal bool Swapped;
+        internal uint Interval=500;
+        internal int Fires;
+        internal bool Add(int buttons,int time,int x=0,int y=0,int hit=-1,int delay=0,bool blocked=false){
+            var at=new MousePoint(-913+x,101+y);
+            bool fire=Pair.AddRaw(buttons,at,time,unchecked(time+delay),Interval,Swapped,blocked,new IntPtr(hit),
+                DesktopActions.ClickDistance(4,1),DesktopActions.ClickDistance(4,1),
+                DesktopActions.DragDistance(6,1),DesktopActions.DragDistance(6,1));
+            if(fire)Fires++;
+            return fire;
+        }
+        internal void Motion(int hz,int start,int duration,int center,int amplitude){
+            // At 8000 Hz several distinct packets share the same millisecond.
+            for(int n=1;n<=hz*duration/1000;n++){
+                int offset=n%2==0?0:n%4==1?amplitude:-amplitude;
+                Add(0,start+n*1000/hz,center+offset,-offset,hit:0);
+            }
+        }
+    }
+    static void RawPairs(){
+        Check(DesktopActions.ClickDistance(4,1)==4&&DesktopActions.ClickDistance(4,1.35)==6&&
+              DesktopActions.ClickDistance(16,1.5)==8&&DesktopActions.ClickDistance(0,0)==1,
+            "pair tolerance scales up for DPI and preserves a larger system rectangle");
+        Check(DesktopActions.DragDistance(4,1.35)==6&&DesktopActions.DragDistance(9,1.5)==9&&
+              DesktopActions.DragDistance(0,0)==1,"drag tolerance uses the full system distance");
+        foreach(int hz in new[]{125,1000,8000}){
+            var replay=new RawReplay();
+            for(int round=0;round<2;round++){
+                int t=100+round*240;
+                replay.Add(1,t);
+                replay.Motion(hz,t,32,0,3);
+                replay.Add(2,t+33,3,-3);
+                replay.Motion(hz,t+34,80,0,18);
+                replay.Add(1,t+115,3);
+                replay.Motion(hz,t+115,32,3,3);
+                Check(replay.Fires==round&&replay.Add(2,t+148,6,-3)&&!replay.Pair.Pending,
+                    hz+" Hz jitter and between-click excursion fire once on release, round "+(round+1));
+            }
+            replay.Add(3,600);replay.Add(1,660);
+            replay.Motion(hz,660,32,0,20);
+            replay.Add(2,700);replay.Add(3,740);
+            Check(replay.Fires==2,hz+" Hz drag out and back cannot complete or prime a pair");
+        }
+        var raw=new RawReplay();
+        Check(!raw.Add(3,0)&&raw.Add(3,0)&&!raw.Pair.Pending,"two combined primary taps at one tick count once");
+        Check(!raw.Add(1,40)&&!raw.Add(2,50,6)&&raw.Add(3,100,4),
+            "release drift uses drag tolerance while the next press uses pair tolerance");
+        Check(!raw.Add(3,120)&&!raw.Add(3,180,5),"second press beyond pair tolerance stays separate");
+        raw=new RawReplay();
+        raw.Add(1,0);raw.Add(2,10,y:7);raw.Add(3,30);
+        Check(raw.Fires==0,"coalesced drag beyond vertical tolerance cannot prime a pair");
+        raw=new RawReplay{Swapped=true};
+        Check(!raw.Add(4,10)&&!raw.Add(8,20)&&raw.Add(12,60)&&!raw.Add(3,80)&&!raw.Pair.Pending,
+            "swapped primary accepts separate and combined packets and rejects physical left");
+        foreach(int flags in new[]{2,4,8,16,64,256,0x400,0x800,1|4,1|0x400,3|8}){
+            raw=new RawReplay();
+            raw.Add(3,20);raw.Add(flags,50);raw.Add(3,80);
+            Check(raw.Fires==0,"other buttons, wheel, mixed flags or orphan release break a pair ("+flags+")");
+        }
+        raw=new RawReplay();
+        raw.Add(3,10);raw.Add(1,40);raw.Add(3,42);raw.Add(2,45);raw.Add(3,70);
+        Check(raw.Fires==0,"a combined packet while held cancels the sequence");
+        raw=new RawReplay();
+        raw.Add(3,10);raw.Add(1,40);raw.Add(2,50,blocked:true);raw.Add(3,70);
+        Check(raw.Fires==0,"modifier before release cancels both clicks");
+        raw=new RawReplay();
+        raw.Add(3,10);raw.Add(3,40,blocked:true);raw.Add(3,70);
+        Check(raw.Fires==0,"a blocked combined tap cannot complete or arm a pair");
+        raw=new RawReplay();
+        raw.Add(3,10);raw.Add(3,40,hit:111);raw.Add(3,80,hit:0);raw.Add(3,120,hit:111);
+        Check(raw.Fires==0&&raw.Add(3,150,hit:111),"desktop, transparent frame and excluded icon never cross-pair");
+        raw.Add(3,200,hit:111);raw.Add(1,240,hit:111);raw.Add(2,250,hit:112);raw.Add(3,280,hit:111);
+        Check(raw.Fires==1,"release over another blank frame cannot complete or arm a pair");
+        foreach(int interval in new[]{200,500,900}){
+            int age=interval==200?750:interval==500?1000:1500;
+            raw=new RawReplay{Interval=(uint)interval};
+            Check(!raw.Add(1,10,delay:age)&&!raw.Add(2,20,delay:age)&&
+                  !raw.Add(1,10+interval,delay:age)&&raw.Add(2,40+interval,delay:age),
+                "dispatcher delay up to "+age+" ms preserves the system press-to-press interval");
+            raw=new RawReplay{Interval=(uint)interval};
+            raw.Add(3,3000);raw.Add(3,3100,delay:age+1);raw.Add(3,3200,delay:age);
+            Check(raw.Fires==0,"a packet older than "+age+" ms cancels rather than arming a pair");
+            raw.Pair.Clear();
+            Check(!raw.Add(3,5000,delay:interval)&&!raw.Add(3,5001+interval),
+                "close receipt times cannot join clicks beyond "+interval+" ms");
+        }
+        raw=new RawReplay();
+        Check(!raw.Add(3,Int32.MaxValue-50,delay:300)&&raw.Add(3,Int32.MinValue+20,delay:300),
+            "message and receipt times survive signed tick wrap");
+        raw.Add(3,100);raw.Pair.Clear();
+        Check(!raw.Add(3,120)&&raw.Add(3,160),"reset discards the old click and accepts a fresh pair");
+    }
     [STAThread] public static int Main(){
         var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
         Desk.Testing=true;
@@ -61,7 +157,7 @@ internal static class GestureCheck {
         Desk.Dirs=new[]{Path.Combine(Desk.Home,"Desk"),Path.Combine(Desk.Home,"Common")};
         using(var g=System.Drawing.Graphics.FromHwnd(IntPtr.Zero))Desk.Scale=g.DpiX/96.0;
         try{
-            ClickPairs();Desk.TestGestures();
+            ClickPairs();RawPairs();Desk.TestGestures();
             Check(!Directory.Exists(Desk.Home),"no layout or profile files created");
             Console.WriteLine("COMPLETE "+Count);return 0;
         }catch(Exception ex){Console.Error.WriteLine("FAIL "+ex);return 1;}

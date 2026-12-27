@@ -83,7 +83,7 @@ internal sealed partial class Frame {
     internal enum Zone {Outside,Control,Header,Body}
     DesktopActions.Gesture clicks;
     DispatcherTimer singleHeader;
-    int marginX,marginY;
+    int marginX,marginY,gestureDragX,gestureDragY;
     uint clickTime;
     bool HeaderPending {get{return singleHeader!=null&&singleHeader.IsEnabled;}}
     string lastFile;
@@ -173,11 +173,15 @@ internal sealed partial class Frame {
         if(singleHeader!=null)singleHeader.Stop();
         var size=Forms.SystemInformation.DoubleClickSize;
         clickTime=(uint)Forms.SystemInformation.DoubleClickTime;
-        marginX=Math.Max(1,size.Width/2);marginY=Math.Max(1,size.Height/2);
+        marginX=DesktopActions.ClickDistance(size.Width,Desk.Scale);
+        marginY=DesktopActions.ClickDistance(size.Height,Desk.Scale);
+        var drag=Forms.SystemInformation.DragSize;
+        gestureDragX=DesktopActions.DragDistance(drag.Width,Desk.Scale);
+        gestureDragY=DesktopActions.DragDistance(drag.Height,Desk.Scale);
         clicks.Press(DevicePoint(p),time,clickTime,marginX,marginY,new IntPtr((int)zone));
     }
     void MoveGesture(Point p){
-        if(clicks!=null&&clicks.Pending)clicks.Move(DevicePoint(p),marginX,marginY);
+        if(clicks!=null&&clicks.Held)clicks.Move(DevicePoint(p),gestureDragX,gestureDragY);
     }
     void EndGesture(Point p,int time,bool plain,bool isHeader){
         var zone=GestureZone(p);
@@ -187,7 +191,7 @@ internal sealed partial class Frame {
             if(isHeader)Toggle();
             return;
         }
-        bool fire=clicks.Release(DevicePoint(p),time,clickTime,marginX,marginY,new IntPtr((int)zone));
+        bool fire=clicks.Release(DevicePoint(p),time,clickTime,gestureDragX,gestureDragY,new IntPtr((int)zone));
         if(fire){
             CancelGesture();
             Desk.FrameDoubleClick(!Loose);

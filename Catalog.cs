@@ -175,6 +175,7 @@ internal static partial class Desk {
         }
     }
     static bool Rewrite(Layout d,string before,string after){
+        DesktopStrip.Remember(d);
         bool changed=false;
         foreach(var items in d.Regular.Select(b=>b.Items).Concat(new[]{d.Loose})){
             for(int i=items.Count-1;i>=0;i--){
@@ -191,6 +192,10 @@ internal static partial class Desk {
             if(after==null)d.Spots.RemoveAt(i);else spot.File=after+spot.File.Substring(before.Length);
             changed=true;
         }
+        // A rename only changes the string in its existing slot. A deletion
+        // leaves a vacancy, including in old layouts held by Undo.
+        if(after!=null)d.PreviousLeft=null;
+        DesktopStrip.Sync(d);
         if(after!=null)foreach(var b in d.Boxes.Where(z=>z.Map).ToArray()){
             if(Eq(b.Source,before)||b.Source.StartsWith(before+"\\",StringComparison.OrdinalIgnoreCase)){
                 if(d==Data)Unwatch(b);

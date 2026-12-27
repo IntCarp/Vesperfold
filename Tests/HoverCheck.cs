@@ -1,6 +1,7 @@
 using System;
 using System.Reflection;
 using System.Windows;
+using System.Windows.Input;
 using System.Windows.Threading;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -37,7 +38,7 @@ internal static class HoverCheck {
                 var test=new Frame(box);
                 try{test.HoverChecks(bottom);test.DropHoverChecks(bottom);}finally{test.Close();}
                 var detached=new Frame(box);
-                try{detached.HoverMoveChecks(bottom);}finally{detached.Close();}
+                try{detached.HoverMoveChecks(bottom);detached.ResizeChecks(bottom);}finally{detached.Close();}
                 Desk.Data.Boxes.Remove(box);
             }
             Check(!System.IO.Directory.Exists(Desk.Home)&&Desk.Actions==null,"no configuration writes or desktop input registration");
@@ -87,7 +88,12 @@ internal sealed partial class Frame {
             "expansion keeps the title at its original screen coordinate");
         CheckHover((root.Clip!=null)==SystemParameters.ClientAreaAnimation,"transition honors the Windows animation setting");
         SettleHover();
-        CheckHover(BodyAlpha()>0&&viewer.IsVisible&&grip.Visibility==Visibility.Collapsed,"expanded content renders and avoids temporary resizing");
+        CheckHover(BodyAlpha()>0&&viewer.IsVisible&&grip.IsVisible&&grip.Cursor==Cursors.SizeNWSE,
+            "expanded content exposes a bottom-right resize handle without pinning");
+        var corner=new Point(ActualWidth-1,ActualHeight-1);
+        var edgeHit=InputHitTest(corner) as DependencyObject;
+        CheckHover(edgeHit!=null&&(edgeHit==grip||grip.IsAncestorOf(edgeHit))&&GestureZone(corner)==Zone.Control,
+            "the actual outermost bottom-right corner is a resize control");
         var originalTile=tiles.Children[0];
         LeaveHover();EnterHover();
         CheckHover(!closing.IsEnabled&&transient,"fast re-entry cancels the grace timer");
@@ -259,6 +265,32 @@ internal sealed partial class Frame {
             origin.Close();Desk.Data.Boxes.Remove(source);
             Model.ClearPanel=Model.Borderless=-1;
         }
+    }
+    internal void ResizeChecks(bool bottom){
+        var area=Forms.Screen.PrimaryScreen.WorkingArea;
+        Model.X=area.Left+Desk.PX(20);
+        Model.Y=bottom?area.Bottom-Desk.PX(44):area.Top+Desk.PX(20);
+        Model.H=Desk.PX(254);Model.W=Desk.PX(287);
+        int x=Model.X,y=Model.Y;
+        Model.ClearPanel=1;Model.Borderless=1;
+        foreach(bool global in new[]{false,true}){
+            Model.Locked=!global;Desk.Data.Locked=global;
+            Model.Fold=bottom;transient=bottom;Build();
+            CheckHover(Locked&&grip.Visibility==Visibility.Visible&&grip.Width>=22&&grip.Height>=22&&
+                grip.Background!=null&&grip.Opacity>0,"position lock keeps a visible corner on a clear borderless frame");
+            left0=Desk.Dip(x);top0=Desk.Dip(y)-(bottom?Height-FoldHeight:0);
+            width0=Width;height0=Height;initial=new Point(50,60);
+            moved=false;resizing=true;
+            int dw=Desk.PX(23),dh=-Desk.PX(21);
+            TrackPoint(new System.Drawing.Point(50+dw,60+dh));
+            SaveBounds();
+            CheckHover(Model.X==x&&Model.Y==y&&Model.Fold==bottom&&
+                Model.W==Desk.PX(width0)+dw&&Model.H==Desk.PX(height0)+dh&&
+                !resizing&&(resizeTimer==null||!resizeTimer.IsEnabled),
+                "corner drag persists both dimensions and keeps the locked title anchor and fold state");
+            moved=false;
+        }
+        Desk.Data.Locked=Model.Locked=false;
     }
     internal void HoverMoveChecks(bool bottom){
         // Detached, never shown. Feed coordinates directly into the same

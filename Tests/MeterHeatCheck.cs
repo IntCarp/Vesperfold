@@ -45,6 +45,13 @@ internal static class MeterHeatCheck
         var gpu=new MeterHeat.Readings(128);
         gpu.Add("cpu","CPU Package",69);
         Check(gpu.Missing==128 && Double.IsNaN(gpu.CpuValue),"CPU disabled");
+        var separated=new MeterHeat.Readings(448);
+        foreach(string id in new[]{"/acpi/0/temperature/0","/ec/0/temperature/0","/ectz/0/temperature/0"})
+            separated.WmiSensor(id,"CPU Package",87);
+        separated.Add("ec","CPU Package",87);
+        separated.Add("acpi","GPU Core",87);
+        Check(Double.IsNaN(separated.CpuValue)&&Double.IsNaN(separated.GpuValue)&&separated.Missing==192,
+            "thermal zones cannot stand in for missing package or GPU sensors");
     }
 
     static void Text(MemoryMappedViewAccessor view,int at,string s)
@@ -98,6 +105,9 @@ internal static class MeterHeatCheck
         var h=new MeterHeat();
         h.Read(63,null,out cpu,out gpu);
         Check(Double.IsNaN(cpu)&&Double.IsNaN(gpu),"temperature toggles off");
+        int touched=0;
+        h.Read(256,()=>{touched++;return true;},out cpu,out gpu);
+        Check(touched==0&&Double.IsNaN(cpu)&&Double.IsNaN(gpu),"EC-only mask bypasses CPU and GPU discovery");
         h.Read(192,()=>true,out cpu,out gpu);
         Check(Double.IsNaN(cpu)&&Double.IsNaN(gpu),"cancel before discovery");
         h.Dispose();h.Dispose();

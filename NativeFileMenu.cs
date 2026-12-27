@@ -2,9 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Windows;
 using System.Windows.Interop;
+using Forms=System.Windows.Forms;
 
 // A short-lived Shell menu host for the existing WPF tile window. The Shell
 // supplies the commands and draws the classic native menu and its submenus.
@@ -80,6 +82,20 @@ internal static partial class NativeFileMenu
     [DllImport("user32")] static extern bool GetCursorPos(out Point point);
     [DllImport("user32")] static extern short GetKeyState(int key);
     [DllImport("user32")] static extern bool PostMessageW(IntPtr window,uint message,IntPtr w,IntPtr l);
+    [DllImport("user32")] static extern int GetWindowLongW(IntPtr window,int index);
+    [DllImport("user32")] static extern bool SetLayeredWindowAttributes(IntPtr window,uint key,byte alpha,uint flags);
+    [DllImport("user32")] static extern bool SetWindowPos(IntPtr window,IntPtr after,int x,int y,int width,int height,uint flags);
+    [DllImport("user32")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32")] static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32")] static extern int MenuItemFromPoint(IntPtr window,IntPtr menu,Point point);
+    [DllImport("user32")] static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32")] static extern IntPtr GetAncestor(IntPtr window,uint flags);
+    [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr window,IntPtr process);
+    [DllImport("kernel32")] static extern uint GetCurrentThreadId();
+    [DllImport("user32",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr window,StringBuilder name,int capacity);
+    [DllImport("user32")] static extern short GetAsyncKeyState(int key);
+    [DllImport("user32")] static extern UIntPtr SetTimer(IntPtr window,UIntPtr id,uint ms,IntPtr callback);
+    [DllImport("user32")] static extern bool KillTimer(IntPtr window,UIntPtr id);
 
     static bool SameParent(IntPtr left,IntPtr right)
     {
@@ -106,6 +122,39 @@ internal static partial class NativeFileMenu
         internal IntPtr Menu;
         internal uint Count;
         internal bool Rename,Tracking,Presented;
+        internal IntPtr PopupOwner { get; private set; }
+        readonly HashSet<IntPtr> popups=new HashSet<IntPtr>();
+        readonly IntPtr beforeBuild=Desk.Testing?IntPtr.Zero:GetForegroundWindow();
+        bool ended,cancelled,temporaryOwner;
+        DesktopActions receiver;
+        UIntPtr timer;
+        int buttons;
+
+        // Activating a desktop tile raises it above other apps. Give USER32
+        // an independent, hit-transparent foreground owner just for the menu.
+        sealed class MenuOwner : Forms.NativeWindow,IDisposable
+        {
+            readonly Session session;
+            internal MenuOwner(Session value) { session=value; }
+            internal bool Open(Point p)
+            {
+                CreateHandle(new Forms.CreateParams {
+                    Style=unchecked((int)0x80000000), // WS_POPUP, initially hidden
+                    ExStyle=0x800a0, // WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT
+                    X=p.X,Y=p.Y,Width=1,Height=1
+                });
+                return SetLayeredWindowAttributes(Handle,0,0,2) &&
+                    SetWindowPos(Handle,IntPtr.Zero,p.X,p.Y,1,1,0x54); // SHOWWINDOW | NOACTIVATE | NOZORDER
+            }
+            protected override void WndProc(ref Forms.Message m)
+            {
+                bool handled=false;
+                var result=session.Message(m.HWnd,m.Msg,m.WParam,m.LParam,ref handled);
+                if (handled) { m.Result=result; return; }
+                base.WndProc(ref m);
+            }
+            public void Dispose() { if (Handle!=IntPtr.Zero) DestroyHandle(); }
+        }
 
         internal bool Build(IntPtr owner,string[] files,bool rename,bool extended)
         {
@@ -186,15 +235,92 @@ internal static partial class NativeFileMenu
             finally { Marshal.FreeCoTaskMem(buffer); }
         }
 
+        internal bool OverMenu(int x,int y)
+        {
+            if (!Tracking || ended || PopupOwner==IntPtr.Zero) return false;
+            var p=new Point { X=x,Y=y };
+            // Use the active popup handles, including lazily populated Shell
+            // submenus, instead of assuming the root rectangle covers them.
+            foreach (IntPtr menu in popups)
+                if (MenuItemFromPoint(IntPtr.Zero,menu,p)>=0) return true;
+            // A border, separator or scroll arrow need not have an item ID.
+            IntPtr root=GetAncestor(WindowFromPoint(p),2); // GA_ROOT
+            if (root==IntPtr.Zero || root==PopupOwner) return false;
+            // A Shell extension may host its flyout on a different thread.
+            // Only the one-use owner has an unambiguous ownership chain.
+            if (temporaryOwner && GetAncestor(root,3)==PopupOwner) return true; // GA_ROOTOWNER
+            if (GetWindowThreadProcessId(root,IntPtr.Zero)!=GetCurrentThreadId()) return false;
+            var name=new StringBuilder(16);
+            return GetClassName(root,name,name.Capacity)>0 && name.ToString()=="#32768";
+        }
+
+        void Cancel()
+        {
+            if (Tracking && Presented && !ended && !cancelled)
+            {
+                cancelled=true;
+                if (!EndMenu())
+                {
+                    // A nested extension may still be entering menu mode.
+                    // Allow another attempt and never cancel the source tile.
+                    cancelled=false;
+                    if (temporaryOwner && !ended && PopupOwner!=IntPtr.Zero)
+                        PostMessageW(PopupOwner,0x1f,IntPtr.Zero,IntPtr.Zero); // WM_CANCELMODE
+                }
+            }
+        }
+
+        internal void PressAt(int x,int y)
+        {
+            if (Tracking && Presented && !ended && !cancelled && !OverMenu(x,y)) Cancel();
+        }
+
+        static int Key(int key,int bit)
+        {
+            short state=GetAsyncKeyState(key);
+            return state<0?bit:((state&1)!=0?bit<<8:0);
+        }
+        const int Escape=32;
+        int ReadButtons()
+        {
+            int keys=Key(27,Escape);
+            // The Raw Input receiver supplies the original press coordinates.
+            // Re-sampling a held button at the cursor's new position can
+            // dismiss a submenu as the pointer travels towards it.
+            if (receiver!=null) return keys;
+            return keys|Key(1,1)|Key(2,2)|Key(4,4)|Key(5,8)|Key(6,16);
+        }
+        void CheckInput()
+        {
+            int state=ReadButtons();
+            int pressed=((state&255)|(state>>8))&~buttons;
+            buttons=state&255;
+            if ((pressed&Escape)!=0 && GetForegroundWindow()!=PopupOwner) Cancel();
+            Point p;
+            if (receiver==null && (pressed&31)!=0 && GetCursorPos(out p)) PressAt(p.X,p.Y);
+        }
+
+        IntPtr SourceMessage(IntPtr window,int message,IntPtr w,IntPtr l,ref bool handled)
+        {
+            if (message==2 || (message==0x18 && w==IntPtr.Zero) || (message==5 && w==(IntPtr)1))
+                Cancel(); // source destroyed, hidden, or minimized
+            return IntPtr.Zero;
+        }
+
         internal IntPtr Message(IntPtr window,int message,IntPtr w,IntPtr l,ref bool handled)
         {
             if (!Tracking) return IntPtr.Zero;
             if (message==0x211 || (message==InitPopup && w==Menu)) Presented=true; // WM_ENTERMENULOOP
-            if (message==2 || (message==0x18 && w==IntPtr.Zero) || (message==5 && w==(IntPtr)1))
+            if (message==InitPopup && w!=IntPtr.Zero) popups.Add(w);
+            if (message==0x125) popups.Remove(w); // WM_UNINITMENUPOPUP
+            if (message==0x212) ended=true; // WM_EXITMENULOOP
+            if (message==0x113 && timer!=UIntPtr.Zero && (ulong)w.ToInt64()==timer.ToUInt64())
             {
-                EndMenu(); // owner destroyed, hidden, or minimized
+                handled=true;
+                if (Presented && !ended && !cancelled) CheckInput();
                 return IntPtr.Zero;
             }
+            SourceMessage(window,message,w,l,ref handled);
             if (message!=InitPopup && message!=MenuChar &&
                 !((message==DrawItem || message==MeasureItem) && w==IntPtr.Zero)) return IntPtr.Zero;
             try
@@ -217,24 +343,47 @@ internal static partial class NativeFileMenu
 
         internal uint Track(HwndSource source,Point point)
         {
-            IntPtr window=source.Handle;
-            HwndSourceHook hook=Message;
-            source.AddHook(hook);
-            try
+            if (source.IsDisposed) return 0;
+            bool noActivate=(GetWindowLongW(source.Handle,-20)&0x08000000)!=0;
+            using (var proxy=noActivate?new MenuOwner(this):null)
             {
-                if (source.IsDisposed) return 0;
-                Tracking=true;
-                // TPM_RETURNCMD | TPM_RIGHTBUTTON. Keep owner notifications
-                // enabled for dynamic submenus and owner-drawn Shell extensions.
-                return TrackPopupMenuEx(Menu,0x102,point.X,point.Y,window,IntPtr.Zero);
-            }
-            finally
-            {
-                Tracking=false;
-                if (!source.IsDisposed)
+                if (proxy!=null && !proxy.Open(point)) return 0;
+                HwndSourceHook hook=proxy==null?new HwndSourceHook(Message):SourceMessage;
+                source.AddHook(hook);
+                try
                 {
-                    source.RemoveHook(hook);
-                    PostMessageW(window,0,IntPtr.Zero,IntPtr.Zero); // WM_NULL after tracking
+                    temporaryOwner=proxy!=null;
+                    PopupOwner=temporaryOwner?proxy.Handle:source.Handle;
+                    Presented=ended=cancelled=false;
+                    if (!Desk.Testing)
+                    {
+                        // Ask once, only for our own proxy. Respect a user
+                        // switching apps while a slow Shell extension loads.
+                        if (proxy!=null && beforeBuild!=IntPtr.Zero && GetForegroundWindow()==beforeBuild)
+                            SetForegroundWindow(PopupOwner);
+                        if (source.IsDisposed) return 0;
+                        var input=Desk.Actions;
+                        if (input!=null && input.SetMenuReceiver(PressAt)) receiver=input;
+                        buttons=ReadButtons()&255;
+                        timer=SetTimer(PopupOwner,(UIntPtr)0x564D4658,20,IntPtr.Zero);
+                    }
+                    Tracking=true;
+                    // TPM_RETURNCMD | TPM_RIGHTBUTTON, retain all owner-draw
+                    // and dynamic submenu notifications for Shell extensions.
+                    uint command=TrackPopupMenuEx(Menu,0x102,point.X,point.Y,PopupOwner,IntPtr.Zero);
+                    return cancelled?0:command;
+                }
+                finally
+                {
+                    Tracking=false;
+                    if (timer!=UIntPtr.Zero) { KillTimer(PopupOwner,timer); timer=UIntPtr.Zero; }
+                    if (receiver!=null) { receiver.SetMenuReceiver(null); receiver=null; }
+                    if (!source.IsDisposed) source.RemoveHook(hook);
+                    if (proxy!=null || !source.IsDisposed)
+                        PostMessageW(PopupOwner,0,IntPtr.Zero,IntPtr.Zero); // WM_NULL after tracking
+                    popups.Clear();
+                    temporaryOwner=false;
+                    PopupOwner=IntPtr.Zero;
                 }
             }
         }

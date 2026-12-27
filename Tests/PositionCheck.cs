@@ -18,6 +18,26 @@ internal static class PositionCheck {
 }
 
 internal sealed partial class Frame {
+    internal int AtSlot(string file){
+        var tile=tiles.Children.OfType<Border>().FirstOrDefault(b=>file.Equals(b.Tag));
+        return tile==null?-1:tiles.Children.IndexOf(tile);
+    }
+    internal bool EmptySlot(int index){
+        if(index<0||index>=tiles.Children.Count)return false;
+        var tile=tiles.Children[index] as Border;
+        return tile!=null&&tile.Tag==null&&tile.Background==null&&!tile.IsHitTestVisible&&!tile.Focusable;
+    }
+    internal Point ScrollToEmptyCell(int index,bool bottom=false){
+        viewer.ScrollToVerticalOffset(bottom?viewer.ScrollableHeight:Row);UpdateLayout();
+        if(viewer.VerticalOffset<1||!EmptySlot(index))throw new InvalidOperationException("expected visible vacancy after scrolling");
+        var center=new Point(Column/2,Row/2);
+        var local=tiles.Children[index].TranslatePoint(center,viewer);
+        if(!new Rect(viewer.RenderSize).Contains(local))throw new InvalidOperationException("cell is not visible");
+        return tiles.Children[index].PointToScreen(center);
+    }
+    internal Point OffsetOf(string file){
+        return tiles.Children[AtSlot(file)].TranslatePoint(new Point(),this);
+    }
     internal IEnumerable<string> TileNames(){
         return tiles.Children.OfType<Border>().Where(b=>b.Tag is string).Select(b=>(string)b.Tag);
     }
@@ -55,6 +75,21 @@ internal static partial class Desk {
         Check(plan.Cells.Values.Distinct().Count()==56,"collisions resolved to unique grid cells");
         Check(plan.Cells.Values.All(c=>!forbidden.IntersectsWith(c)),"avoid occupied frame area");
         Check(plan.Cells.Values.Where(c=>c.X>0).All(c=>c.X>=136||c.Y>=9+2*146),"reserve occupied cells of the left desktop strip");
+        var adjacent=new Layout();
+        adjacent.Loose.AddRange(new[]{"A","B"});
+        adjacent.Spots.Add(new DesktopSpot{File="A",X=310,Y=219});
+        adjacent.Spots.Add(new DesktopSpot{File="B",X=186,Y=219});
+        var main=new[]{new Rectangle(0,0,620,438)};
+        var obstruction=new[]{new Rectangle(248,146,124,146)};
+        var protectedCell=new Rectangle(124,146,124,146);
+        var displaced=DesktopGrid.Resolve(adjacent,main,obstruction,124,146,0,0);
+        Check(displaced.Cells["B"]==protectedCell&&displaced.Cells["A"]!=protectedCell,
+            "a covered desktop icon leaves neighbouring saved positions untouched");
+        adjacent.Spots.Add(new DesktopSpot{File="C",X=displaced.Cells["A"].X+62,Y=displaced.Cells["A"].Y+73});
+        adjacent.Loose.Add("C");
+        var withDrop=DesktopGrid.Resolve(adjacent,main,obstruction,124,146,0,0,2);
+        Check(withDrop.Cells["B"]==protectedCell&&withDrop.Cells["A"]==displaced.Cells["A"]&&
+            withDrop.Cells.Values.Distinct().Count()==3,"new drops respect a neighbour and the covered icon's temporary position");
         var tail=new Layout();
         tail.Loose.AddRange(new[]{Computer,Bin,"new"});
         tail.Spots.Add(new DesktopSpot{File="new",X=58,Y=615});
@@ -62,6 +97,12 @@ internal static partial class Desk {
         Check(free.Cells["new"].Contains(58,615),"unused cells below the first two icons stay available");
         tail.Spots[0].Y=64;
         Check(!DesktopGrid.Resolve(tail,new[]{a},new Rectangle[0],124,146,12,9).Cells["new"].Contains(58,64),"existing icon blocks a new drop");
+        tail.LeftGaps.Add(1);tail.Spots[0].Y=225;
+        Check(DesktopGrid.Resolve(tail,new[]{a},new Rectangle[0],124,146,12,9).Cells["new"].Contains(58,225),
+            "an interior hole receives a desktop drop");
+        tail.Spots[0].Y=375;
+        Check(!DesktopGrid.Resolve(tail,new[]{a},new Rectangle[0],124,146,12,9).Cells["new"].Contains(58,375),
+            "the occupied cell below the gap stays reserved");
         Check(plan.Cells.Count(c=>b.Contains(c.Value))==24,"negative-coordinate monitor receives its drops");
         var cells=plan.Columns.SelectMany(c=>c.Slots).Where(p=>p!=null).ToArray();
         Check(cells.Distinct().Count()==56&&cells.Length==56,"column windows never duplicate references");
@@ -84,12 +125,151 @@ internal static partial class Desk {
         Check(shown.SequenceEqual(Data.Loose.OrderBy(p=>p))&&shown.Distinct(Compare).Count()==shown.Length,message);
         Check(windows.Where(f=>f.Placed).All(f=>f.IconBoundsOK()),"individual placed icons retain hit areas and fit their windows");
     }
+    static Frame Strip {get{return windows.Single(f=>f.Model==null&&!f.Placed);}}
+    static void CheckGaps(){
+        var screen=Forms.Screen.PrimaryScreen.WorkingArea;
+        string a=Path.Combine(Home,"alpha.lnk"),b=Path.Combine(Home,"beta.lnk"),c=Path.Combine(Home,"gamma.lnk");
+        string incoming=Path.Combine(Home,"added.lnk"),renamed=Path.Combine(Home,"renamed.lnk");
+        Data=new Layout{Managed=true,DesktopSize=0};
+        Data.Boxes.Add(new Box{X=screen.Right-PX(230),Y=screen.Top+PX(12),W=PX(210),H=PX(188)});
+        Data.Loose.AddRange(new[]{Bin,a,b,c,Computer});
+        int rows=Math.Max(1,(int)Math.Floor((SystemParameters.WorkArea.Height-6)/Dip(Frame.CellHeight)));
+        for(int n=Data.Loose.Count;n<=rows;n++)Data.Loose.Add(Path.Combine(Home,"old-"+n+".lnk"));
+        var old=Encode(Data);
+        using(var ms=new MemoryStream(old))Data=Read(ms);
+        Refresh();CheckViews("legacy layout starts with one tile per reference");
+        Check(Data.LeftGaps.Count==0&&Data.Spots.Count==0&&Strip.AtSlot(b)==2,"legacy left order needs no migration");
+        string last=Data.Loose.Last();
+        var original=Strip.OffsetOf(last);
+        var drag=new IconDrag(new[]{a},null);
+        drag.AcceptFrame(Data.Boxes[0],null,false);
+        drag.Finish(DragDropEffects.Move,null)();
+        CheckViews("moving a left item into a frame does not duplicate it");
+        Check(Data.LeftGaps.SequenceEqual(new[]{1})&&Strip.EmptySlot(1)&&Strip.AtSlot(b)==2&&
+              Strip.OffsetOf(last)==original&&Data.Spots.Count==0,"the hole passes input through and the next column stays fixed");
+        var sparse=Encode(Data);
+        using(var ms=new MemoryStream(sparse))Data=Read(ms);
+        Refresh();
+        Check(Encode(Data).SequenceEqual(sparse)&&Strip.EmptySlot(1)&&Strip.AtSlot(b)==2,
+            "empty slots round trip without serializing placeholder files");
+        Data.DesktopSort=1;Refresh();
+        Check(Strip.TileNames().SequenceEqual(Catalog.OrderedLoose())&&!Strip.EmptySlot(1),
+            "explicit sort shows a compact view");
+        Data.DesktopSort=0;Refresh();
+        Check(Strip.EmptySlot(1)&&Strip.AtSlot(b)==2,"manual order restores saved slots after sorting");
+        Undo();
+        Check(!HasUndo&&Strip.AtSlot(a)==1&&Strip.AtSlot(b)==2&&Data.LeftGaps.Count==0,
+            "one undo restores the source icon and its slot");
+        Place(new[]{a},Data.Boxes[0]);
+        Data.Loose.Add(incoming);Refresh();
+        Check(Data.LeftGaps.Count==0&&Strip.AtSlot(incoming)==1&&Strip.AtSlot(b)==2,
+            "a new reference fills a vacancy without shifting existing icons");
+        Renamed(incoming,renamed);Refresh();
+        Check(Strip.AtSlot(renamed)==1&&Strip.AtSlot(b)==2,"renaming a file preserves its cell");
+        Renamed(renamed,null);Refresh();
+        Check(Strip.EmptySlot(1)&&Strip.AtSlot(b)==2,"deleting a reference leaves a vacancy");
+        DropAt(new[]{c},null,b,false);
+        Check(Strip.EmptySlot(1)&&Strip.AtSlot(c)==2&&Strip.AtSlot(b)==3,"explicit left reordering honors the insertion point");
+        Undo();
+        Check(Strip.EmptySlot(1)&&Strip.AtSlot(b)==2&&Strip.AtSlot(c)==3,"undo restores manual order with the vacancy");
+        GatherIcons();
+        Check(Data.LeftGaps.Count==0&&Strip.AtSlot(b)==1,"gather closes gaps even with no manually positioned icons");
+        Undo();Check(Strip.EmptySlot(1)&&Strip.AtSlot(b)==2,"gather with gaps only is reversible");
+        int x=screen.Left+PX(8)+Frame.CellWidth/2,y=screen.Top+PX(6)+Frame.CellHeight+Frame.CellHeight/2;
+        PlaceOnDesktop(new[]{a},x,y);
+        Check(Data.Spots.Count==1&&DesktopGrid.Current().Cells[a].Contains(x,y)&&Strip.AtSlot(b)==2,
+            "a placed item lands at the requested hole without moving the next row");
+        Data.Loose.Add(incoming);Refresh();
+        Check(DesktopGrid.Current().Cells[a].Contains(x,y)&&Strip.AtSlot(b)==2&&Strip.AtSlot(incoming)>Strip.AtSlot(last),
+            "new items cannot displace a manually placed icon in a vacancy");
+        PlaceOnDesktop(new[]{b},screen.Left+screen.Width/2,screen.Top+screen.Height/2);
+        Check(Strip.EmptySlot(2)&&Strip.AtSlot(c)==3&&Data.Spots.Count==2,"left to free desktop preserves later slots");
+        CheckViews("sparse left strip and placed columns show every reference exactly once");
+        Place(new[]{b},null);
+        Check(Strip.AtSlot(b)==2&&Strip.AtSlot(c)==3&&Data.Spots.Count==1,"return to the left uses the first available gap");
+        Data.LeftGaps.AddRange(new[]{-1,1,Int32.MaxValue});
+        using(var ms=new MemoryStream(Encode(Data)))Data=Read(ms);
+        Refresh();
+        Check(Data.LeftGaps.SequenceEqual(new[]{1}),"invalid and duplicate saved gaps cannot expand the strip");
+        foreach(var f in windows)f.Close();
+        windows.Clear();undo.Clear();
+    }
+    static void CheckTemporaryCell(){
+        Data=new Layout{Managed=true,DesktopSize=2};
+        var area=Forms.Screen.PrimaryScreen.WorkingArea;
+        int width=Frame.CellWidth,step=Frame.CellHeight;
+        int x=area.Left+PX(8),y=area.Top+PX(6)+step;
+        var home=Path.Combine(Home,"temporary.lnk");
+        Data.Loose.AddRange(new[]{Bin,Computer,home});
+        Data.LeftGaps.Add(1);
+        Data.Spots.Add(new DesktopSpot{File=home,X=x+width+width/2,Y=y+step/2});
+        Data.Boxes.Add(new Box{X=x+width,Y=y,W=width,H=step});
+        Refresh();CheckViews("obstructed anchor has a free cell on the left");
+        var cell=DesktopGrid.Current().Cells[home];
+        Check(cell.Left==x&&cell.Top==y,"covered icon temporarily occupies a left vacancy");
+        var fresh=Path.Combine(Home,"new-after-obstacle.lnk");
+        Data.Loose.Add(fresh);Refresh();CheckViews("new desktop file arrives while anchor obstructed");
+        Check(DesktopGrid.Current().Cells[home]==cell&&Strip.EmptySlot(1)&&Strip.AtSlot(fresh)==3,
+            "an incoming file leaves temporarily occupied cells undisturbed");
+        Data.Boxes.Clear();Refresh();CheckViews("obstruction removed");
+        Check(DesktopGrid.Current().Cells[home].Left==x+width&&Strip.AtSlot(fresh)==3,
+            "only the obstructed icon returns to its home");
+        foreach(var f in windows)f.Close();
+        windows.Clear();undo.Clear();
+    }
+    static void CheckOverflow(){
+        Data=new Layout{Managed=true,DesktopSize=2};
+        int rows=Math.Max(1,(int)Math.Floor((SystemParameters.WorkArea.Height-6)/Dip(Frame.CellHeight)));
+        Data.Loose.AddRange(new[]{Bin,Computer});
+        for(int n=2;n<4*rows;n++)Data.Loose.Add(Path.Combine(Home,"base-"+n+".lnk"));
+        Refresh();CheckViews("four full columns are visible");
+        var starts=Enumerable.Range(0,4).Select(i=>Data.Loose[i*rows]).ToArray();
+        var positions=starts.Select(Strip.OffsetOf).ToArray();
+        string tail=Path.Combine(Home,"overflow.lnk");
+        Data.Loose.Add(tail);Refresh();CheckViews("first scroll row keeps all references");
+        Check(starts.Select(Strip.OffsetOf).SequenceEqual(positions),"adding a fifth column worth of data does not move the first four columns");
+        Check(Strip.OffsetOf(tail).X==positions[0].X&&Strip.OffsetOf(tail).Y>Strip.OffsetOf(Data.Loose[rows-1]).Y,
+            "overflow continues in a row below the four fixed columns");
+        Renamed(tail,null);Refresh();CheckViews("return to four columns after deleting the tail");
+        Check(starts.Select(Strip.OffsetOf).SequenceEqual(positions),"deleting the overflow tail keeps every column start fixed");
+        for(int i=0;i<6;i++)Data.Loose.Add(Path.Combine(Home,"extra-"+i+".lnk"));
+        Refresh();CheckViews("two extra rows arranged");
+        string extra=Data.Loose[4*rows+4];
+        var before=Strip.OffsetOf(extra);
+        Renamed(Data.Loose[1+rows],null);Refresh();CheckViews("vacancy inside a scrollable strip");
+        Check(Strip.EmptySlot(rows+1)&&Strip.OffsetOf(extra)==before&&starts.Select(Strip.OffsetOf).SequenceEqual(positions),
+            "interior gaps do not shift overflow cells or column starts");
+        var saved=Encode(Data);
+        using(var ms=new MemoryStream(saved))Data=Read(ms);
+        Refresh();CheckViews("reload scrollable strip");
+        Check(Strip.EmptySlot(rows+1)&&Strip.OffsetOf(extra)==before&&starts.Select(Strip.OffsetOf).SequenceEqual(positions),
+            "overflow and visible gaps survive reload");
+        var point=Strip.ScrollToEmptyCell(rows+1);
+        var source=Data.Loose[3];
+        PlaceOnDesktop(new[]{source},(int)point.X,(int)point.Y);
+        CheckViews("drop into the second column while scrolled");
+        Check(Strip.AtSlot(source)==rows+1&&Strip.EmptySlot(3)&&Data.Spots.Count==0,
+            "moving an existing icon into a scrolled vacancy leaves only its own gap");
+        var incoming=Path.Combine(Home,"incoming-overflow.lnk");
+        Renamed(extra,null);Refresh();CheckViews("trim last scroll row");
+        string outside=Data.Loose.Last();
+        int outsideIndex=Strip.AtSlot(outside);
+        // Keep the row long enough to expose the second overflow vacancy.
+        Data.Loose.Add(Path.Combine(Home,"replacement.lnk"));Refresh();CheckViews("new icon uses an earlier hole");
+        point=Strip.ScrollToEmptyCell(4*rows+4,true);
+        PlaceOnDesktop(new[]{incoming},(int)point.X,(int)point.Y);
+        CheckViews("incoming icon dropped over a scrolled vacancy");
+        Check(Strip.AtSlot(incoming)==4*rows+4&&Strip.AtSlot(outside)==outsideIndex&&Data.Spots.Count==0,
+            "overflow vacancy accepts a new file without moving the last icon");
+        foreach(var f in windows)f.Close();
+        windows.Clear();undo.Clear();
+    }
     internal static void CheckPositions(){
         Testing=true;ui=Dispatcher.CurrentDispatcher;
         using(var g=System.Drawing.Graphics.FromHwnd(IntPtr.Zero))Scale=g.DpiX/96.0;
         Home=Path.Combine(Path.GetTempPath(),"Vesperfold.GridCheck."+Guid.NewGuid().ToString("N"));
         Dirs=new[]{Path.Combine(Home,"Desk"),Path.Combine(Home,"Public")};
-        GridMath();
+        GridMath();CheckGaps();CheckTemporaryCell();CheckOverflow();
         Data=new Layout{Hover=true,Locked=true,ClearPanel=true,Borderless=true,DropBar=false,Managed=true};
         SetRendering(true);
         string first=Path.Combine(Home,"example-a.lnk"),second=Path.Combine(Home,"example-b.lnk");

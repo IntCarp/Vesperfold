@@ -434,7 +434,7 @@ internal sealed class Hub {
             Desk.SetRendering(v);Desk.Changed();
         }),"减少常驻内存。若连续缩放不流畅，可关闭并使用系统默认渲染"));
         var experience=Section("整理框");
-        experience.Children.Add(Dialogs.Row("锁定所有位置和尺寸",Switch(data.Locked,v=>{data.Locked=v;refresh();})));
+        experience.Children.Add(Dialogs.Row("锁定所有位置",Switch(data.Locked,v=>{data.Locked=v;refresh();}),"仍可拖动整理框和监控的右下角调整大小"));
         experience.Children.Add(Dialogs.Row("靠近其他框时吸附",Switch(data.Snap,v=>{data.Snap=v;Desk.Changed();})));
         experience.Children.Add(Dialogs.Row("悬停展开，移开后收起",Switch(data.Hover,v=>{data.Hover=v;refresh();})));
         experience.Children.Add(Dialogs.Row("在标题栏显示搜索按钮",Switch(data.SearchButton,v=>{data.SearchButton=v;refresh();}),"只在当前整理框中搜索，按 Esc 退出"));
@@ -449,8 +449,11 @@ internal sealed class Hub {
         var direction=Art.Put(sort,Btn(data.DesktopDesc?"降序":"升序",()=>{Desk.Snapshot();data.DesktopDesc=!data.DesktopDesc;refresh();}),2);
         direction.Height=28;direction.IsEnabled=data.DesktopSort!=0;
         style.Children.Add(Dialogs.Row("左侧图标排序",sort,"排序时将系统图标排在前面"));
-        if(data.Managed&&data.Spots.Count>0)
-            style.Children.Add(Dialogs.Row("自由摆放的图标",Btn("收回左侧",Desk.GatherIcons),data.Spots.Count+" 个图标按桌面落点摆放。收回后可撤销。"));
+        if(data.Managed&&(data.Spots.Count>0||data.LeftGaps.Count>0)){
+            bool placed=data.Spots.Count>0;
+            style.Children.Add(Dialogs.Row(placed?"自由摆放的图标":"左侧空位",Btn(placed?"收回左侧":"排紧图标",Desk.GatherIcons),
+                placed?data.Spots.Count+" 个图标按桌面落点摆放。收回后会排紧左侧图标，可撤销。":"移走图标后保留空位。排紧后可撤销。"));
+        }
         style.Children.Add(Dialogs.Row("显示快捷方式箭头",Switch(data.Arrows,v=>{data.Arrows=v;refresh();})));
         style.Children.Add(Dialogs.Row("精简快捷方式名称",Switch(data.ShortLabels,v=>{data.ShortLabels=v;refresh();}),"仅改变显示，保留磁盘上的原名"));
         style.Children.Add(Dialogs.Row("收录公共桌面的文件夹",Switch(data.PublicFolders,v=>{data.PublicFolders=v;Desk.Reconcile();refresh();}),"关闭后保留已添加的项目，停止自动收录新文件夹"));

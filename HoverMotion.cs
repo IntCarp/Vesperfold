@@ -21,7 +21,7 @@ internal sealed partial class Frame {
         delay.Tick+=delegate{HoverElapsed(IsMouseOver);};
         closing.Tick+=delegate{LeaveElapsed(HoverContainsPointer());};
         MouseEnter+=delegate{EnterHover();Fade(grip,.9);};
-        MouseLeave+=delegate{LeaveHover();Fade(grip,ClearPanel?.44:0);};
+        MouseLeave+=delegate{LeaveHover();Fade(grip,.48);};
         PreviewMouseDown+=delegate{HoldPreview();};
         PreviewMouseUp+=delegate{CheckAfterInput();};
         LostMouseCapture+=delegate{CheckAfterInput();};
@@ -186,7 +186,7 @@ internal sealed partial class Frame {
         if(!hoverAbove)return;
         // LayoutItems will assign the normal viewer and scrollbar margins.
         header.VerticalAlignment=divider.VerticalAlignment=indexMark.VerticalAlignment=VerticalAlignment.Top;
-        pager.Margin=new Thickness(0,0,0,8);grip.Margin=new Thickness(0,0,5,5);
+        pager.Margin=new Thickness(0,0,0,8);grip.Margin=new Thickness(0);
         hoverAbove=false;
     }
     void FitHover(){
@@ -204,7 +204,7 @@ internal sealed partial class Frame {
     void LayoutHover(){
         if(!transient&&!hoverPinned)return;
         header.Margin=new Thickness(10,3,10,1);header.Height=32;
-        if(transient)grip.Visibility=Visibility.Collapsed;
+        if(dropPreview)grip.Visibility=Visibility.Collapsed;
         if(!hoverAbove)return;
         if(Desk.Testing)Top=-16000+FoldHeight-Height;
         header.VerticalAlignment=divider.VerticalAlignment=indexMark.VerticalAlignment=VerticalAlignment.Bottom;
@@ -214,19 +214,22 @@ internal sealed partial class Frame {
         viewer.Margin=new Thickness(margin.Left,8,margin.Right,margin.Bottom+FoldHeight);
         rail.Margin=new Thickness(0,10,4,margin.Bottom+FoldHeight+5);
         pager.Margin=new Thickness(0,0,0,FoldHeight+8);
-        grip.Margin=new Thickness(0,0,5,FoldHeight+5);
+        header.Margin=new Thickness(10,3,24,1);
+        grip.Margin=new Thickness(0);
         var fill=plate.Background as LinearGradientBrush;
         if(fill!=null&&!fill.IsFrozen){fill.StartPoint=new Point(0,1);fill.EndPoint=new Point(0,0);}
     }
-    bool SaveHoverBounds(){
+    bool SaveHoverBounds(bool sized=false){
         if(!transient&&!hoverPinned)return false;
         // Save a deliberate move relative to the title, not the temporary
         // preview's top edge. A clipped preview must not shrink the saved size.
         int x=Desk.PX(Left),y=Desk.PX(Top+(hoverAbove?Height-FoldHeight:0));
         var area=Forms.Screen.FromPoint(new System.Drawing.Point(x+Desk.PX(Width/2),y+Desk.PX(18))).WorkingArea;
-        Model.X=Math.Max(area.Left,Math.Min(x,area.Right-Desk.PX(Width)));
-        Model.Y=Math.Max(area.Top,Math.Min(y,area.Bottom-Desk.PX(FoldHeight)));
-        if(!transient){
+        if(!sized){
+            Model.X=Math.Max(area.Left,Math.Min(x,area.Right-Desk.PX(Width)));
+            Model.Y=Math.Max(area.Top,Math.Min(y,area.Bottom-Desk.PX(FoldHeight)));
+        }
+        if(sized||!transient){
             if(Math.Abs(Width-width0)>.5)Model.W=Desk.PX(Width);
             if(Math.Abs(Height-height0)>.5)Model.H=Desk.PX(Height);
         }

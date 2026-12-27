@@ -20,7 +20,7 @@ internal sealed partial class DesktopActions : IDisposable
     Action<int,int> menuReceiver;
     int menuGeneration, routeChangedAt;
     bool discardOlderInput;
-    int generation, dx, dy;
+    int generation, dx, dy, dragX, dragY;
     int hotkey;
     uint modifiers, key;
     Func<int,int,IntPtr> blankTarget;
@@ -60,7 +60,7 @@ internal sealed partial class DesktopActions : IDisposable
     {
         IntPtr hit = WindowFromPoint(point);
         bool nativeList;
-        if (!NativeLayer.DesktopPoint(hit,point.X,point.Y,out nativeList)) return false;
+        if (!NativeLayer.DesktopPoint(hit,point.X,point.Y,out nativeList,true)) return false;
         if (!nativeList) return true;
 
         // A visible Explorer list can have real icons. Reject list items,
@@ -82,6 +82,14 @@ internal sealed partial class DesktopActions : IDisposable
 
     // Coordinates and timestamps are supplied by the message, not measured
     // after a potentially busy dispatcher or an accessibility query.
+    internal static int ClickDistance(int systemSize,double scale)
+    {
+        return Math.Max(1,Math.Max(systemSize/2,(int)Math.Ceiling(4*scale)));
+    }
+    internal static int DragDistance(int systemSize,double scale)
+    {
+        return Math.Max(1,Math.Max(systemSize,(int)Math.Ceiling(4*scale)));
+    }
     internal sealed class Gesture
     {
         bool held, first, second;
@@ -101,7 +109,9 @@ internal sealed partial class DesktopActions : IDisposable
         }
         public void Move(Point p,int dx,int dy)
         {
-            if (Pending && !Near(p,dx,dy)) Clear();
+            // Free motion between clicks is harmless. Compare the actual
+            // two press points, but still cancel a held drag out and back.
+            if (held && !Near(p,dx,dy)) Clear();
         }
         public void Press(Point p,int now,uint interval,int dx,int dy)
         {
@@ -125,6 +135,21 @@ internal sealed partial class DesktopActions : IDisposable
             first=valid && !fire;
             if (!first) Clear();
             return fire;
+        }
+        // The receiver and replay tests use the same raw button sequence.
+        // Input time controls the gesture; delivery lag is a separate guard.
+        internal bool AddRaw(int buttons,Point at,int time,int received,uint interval,bool swapped,
+            bool blocked,IntPtr hit,int pairX,int pairY,int dragX,int dragY)
+        {
+            if(buttons==0){Move(at,dragX,dragY);return false;}
+            int down=swapped?4:1, up=down<<1;
+            int maxAge=(int)Math.Max(750L,Math.Min(1500L,2L*interval));
+            if(blocked||hit==IntPtr.Zero||unchecked(received-time)>maxAge||
+               (buttons!=down&&buttons!=up&&buttons!=(down|up))||
+               (held&&(buttons&down)!=0)||(!held&&buttons==up))
+            {Clear();return false;}
+            if((buttons&down)!=0)Press(at,time,interval,pairX,pairY,hit);
+            return (buttons&up)!=0&&Release(at,time,interval,dragX,dragY,hit);
         }
     }
 
@@ -293,38 +318,37 @@ internal sealed partial class DesktopActions : IDisposable
         if (!doubleClickRequested || (buttons!=0 && discardOlderInput && BeforeRouteChange(GetMessageTime()))) return;
         // The common motion-only path does not allocate, enumerate windows,
         // or dispatch more messages. A drag that returns to its start is invalid.
-        if (buttons==0 && !gesture.Pending) return;
+        if (buttons==0 && !gesture.Held) return;
         uint position=GetMessagePos();
         var point=new Point(unchecked((short)position),unchecked((short)(position>>16)));
-        if (buttons==0) { gesture.Move(point,dx,dy); return; }
+        if (buttons==0) { gesture.Move(point,dragX,dragY); return; }
 
         bool swapped=GetSystemMetrics(23)!=0;
-        bool pressed=buttons==(swapped?4:1);
-        bool released=buttons==(swapped?8:2);
-        if ((!pressed && !released) || (released && !gesture.Held) || Modified() ||
-            GetAsyncKeyState(swapped?1:2)<0 || GetAsyncKeyState(4)<0)
+        int down=swapped?4:1;
+        if ((buttons&~(down|(down<<1)))!=0 || ((buttons&down)==0 && !gesture.Held) || Modified() ||
+            GetAsyncKeyState(swapped?1:2)<0 || GetAsyncKeyState(4)<0 || GetAsyncKeyState(5)<0 || GetAsyncKeyState(6)<0)
         { gesture.Clear(); return; }
 
         int now=GetMessageTime(), epoch=generation;
         uint interval=GetDoubleClickTime();
-        // The clocks may be quantized slightly differently near a tick boundary.
-        if (unchecked(Environment.TickCount-now)>interval || !Blank(point))
-        { gesture.Clear(); return; }
+        if (!Blank(point)) { gesture.Clear(); return; }
         IntPtr hit=blankTarget==null?Desktop:blankTarget(point.X,point.Y);
         if (!DoubleClickActive || epoch!=generation || hit==IntPtr.Zero) { gesture.Clear(); return; }
-        if (pressed)
+        if ((buttons&down)!=0)
         {
-            dx=Math.Max(1,GetSystemMetrics(36)/2);
-            dy=Math.Max(1,GetSystemMetrics(37)/2);
-            gesture.Press(point,now,interval,dx,dy,hit);
+            dx=ClickDistance(GetSystemMetrics(36),Desk.Scale);
+            dy=ClickDistance(GetSystemMetrics(37),Desk.Scale);
+            dragX=DragDistance(GetSystemMetrics(68),Desk.Scale);
+            dragY=DragDistance(GetSystemMetrics(69),Desk.Scale);
         }
-        else if (gesture.Release(point,now,interval,dx,dy,hit)) NotifyDoubleClick(epoch);
+        if(gesture.AddRaw(buttons,point,now,Environment.TickCount,interval,swapped,false,hit,
+            dx,dy,dragX,dragY))NotifyDoubleClick(epoch);
     }
 
     void NotifyDoubleClick(int epoch)
     {
         if (dispatcher.HasShutdownStarted) return;
-        dispatcher.BeginInvoke(DispatcherPriority.Input,new Action(delegate {
+        dispatcher.BeginInvoke(DispatcherPriority.Normal,new Action(delegate {
             if (DoubleClickActive && !disposed && generation==epoch) onBlankDoubleClick();
         }));
     }

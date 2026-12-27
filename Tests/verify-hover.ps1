@@ -1,4 +1,4 @@
-# 隔离验证悬停动画、打断、临时展开和固定后的标题位置，不注册鼠键或写入应用配置。
+﻿# 隔离验证悬停动画、打断、临时展开和固定后的标题位置，不注册鼠键或写入应用配置。
 $ErrorActionPreference='Stop'
 $project=Split-Path -Parent $PSScriptRoot
 $root=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'

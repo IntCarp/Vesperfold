@@ -1,4 +1,4 @@
-# 离屏框内拖放测试，仅在本进程中路由 WPF 事件。不会触发系统拖放或接管桌面。
+﻿# 离屏框内拖放测试，仅在本进程中路由 WPF 事件。不会触发系统拖放或接管桌面。
 $ErrorActionPreference='Stop'
 $project=Split-Path -Parent $PSScriptRoot
 $root=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'

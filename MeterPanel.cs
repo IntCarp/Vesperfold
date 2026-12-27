@@ -12,15 +12,17 @@ internal sealed class MeterPanel
 {
     static MeterPanel current;
     readonly Window window;
-    readonly MonitorOptions draft;
+    readonly MonitorOptions initial,draft;
     readonly bool preview;
-    bool saving;
+    bool saving,editedDisplay,editedFold,editedWidth,resetPosition;
     readonly StackPanel controls = new StackPanel();
     readonly MonitorView view = new MonitorView();
+    readonly ScrollViewer viewport=new ScrollViewer{CanContentScroll=false,Focusable=false,
+        Background=Brushes.Transparent,ClipToBounds=true,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
     readonly Grid surface = new Grid(), ink = new Grid();
     readonly Border plate = new Border{Margin=new Thickness(2),CornerRadius=new CornerRadius(7)};
     readonly Grid caption = Art.GridOf(24,-1,0,22,22);
-    readonly Button[] metrics = new Button[8];
+    readonly Button[] metrics = new Button[labels.Length];
     readonly WrapPanel disks = new WrapPanel{Margin=new Thickness(-3,0,-3,1)};
     readonly TextBlock diskHint=Art.Text("",11.5,Art.Muted);
     readonly TextBlock thermalHint=Art.Text("",11.5,Art.Muted);
@@ -38,20 +40,27 @@ internal sealed class MeterPanel
     readonly TextBlock location = Art.Text("",12,Art.Muted);
     readonly TextBlock passNote = Art.Text("",11.5,Art.Muted);
     readonly TextBlock hint = Art.Text("",12,Art.Muted);
-    readonly string[] labels={"CPU","内存","GPU","网络收发","磁盘读写","可用空间","CPU 温度","GPU 温度"};
+    static readonly string[] labels={"CPU","内存","GPU","网络收发","磁盘读写","可用空间","CPU 温度","GPU 温度","EC 热区"};
     CheckBox display;
     Button reset,fold;
-    Slider opacity;
+    Slider opacity,widthSlider;
     int renderedMask=-1;
     readonly bool narrow;
 
     public static void Open()
     {
-        if(current!=null){current.window.Activate();return;}
-        var next=new MeterPanel(false,0,0);
+        if(current!=null){
+            if(current.window.WindowState==WindowState.Minimized)current.window.WindowState=WindowState.Normal;
+            current.RefreshPlacement();
+            if(!current.preview)current.window.Activate();
+            return;
+        }
+        var next=new MeterPanel(Desk.Testing,0,0);
         current=next;
-        try{next.window.ShowDialog();}
-        finally{current=null;}
+        next.window.Closed+=delegate{if(current==next)current=null;};
+        // Keep desktop gestures available while the settings window is open.
+        try{next.window.Show();}
+        catch{if(current==next)current=null;throw;}
     }
     public static Window Preview(){return new MeterPanel(true,0,0).window;}
     public static Window Preview(double width,double height){return new MeterPanel(true,width,height).window;}
@@ -64,14 +73,15 @@ internal sealed class MeterPanel
             if(!ui.HasShutdownStarted)ui.BeginInvoke(new Action(UpdateSample));
             return;
         }
-        if(panel.window.IsVisible)panel.UpdateValues();
+        if(!panel.saving&&panel.window.IsVisible&&panel.window.WindowState!=WindowState.Minimized)panel.UpdateValues();
     }
 
     MeterPanel(bool test,double width,double height)
     {
         preview=test;
-        draft=Desk.Data.Monitor.Copy();
-        draft.Normalize();
+        initial=Desk.Data.Monitor.Copy();
+        initial.Normalize();
+        draft=initial.Copy();
         diskChoices=test?"CDEF":MeterDisks.Available();
         var work=SystemParameters.WorkArea;
         double w=Math.Min(width>0?width:900,work.Width);
@@ -107,6 +117,7 @@ internal sealed class MeterPanel
         var chrome=Art.Chrome(outer,0);chrome.CornerRadius=new CornerRadius(3);
         window.Content=chrome;
         Redraw();
+        window.Activated+=delegate{if(current==this&&!saving)RefreshPlacement();};
     }
 
     static ScrollViewer Scroll(UIElement content)
@@ -138,7 +149,7 @@ internal sealed class MeterPanel
         title.Children.Add(Lab.Mono("SYSTEM MONITOR",10,Art.Mint,true));
         title.Children.Add(Art.Text("系统监控",17,Art.Ink,true));
         Art.Put(bar,Art.Text("显示系统监控",13,Art.Ink,true),2).Margin=new Thickness(0,0,10,0);
-        display=Art.Put(bar,Switch("显示系统监控",draft.Enabled,on=>{draft.Enabled=on;Redraw();}),3);
+        display=Art.Put(bar,Switch("显示系统监控",draft.Enabled,on=>{editedDisplay=true;draft.Enabled=on;Redraw();}),3);
         Art.Put(bar,Art.Flat(16,"关闭",window.Close,Art.Muted,32),4).HorizontalAlignment=HorizontalAlignment.Right;
         return Strip(bar,false);
     }
@@ -149,14 +160,48 @@ internal sealed class MeterPanel
         info.Margin=new Thickness(0,0,8,0);
         info.TextWrapping=TextWrapping.Wrap;
         var save=Art.Button("保存设置",Save,true,18);save.IsDefault=true;
+        AutomationProperties.SetName(save,"保存设置");
         var actions=Art.Put(row,Dialogs.Footer(window,save),1);actions.Margin=new Thickness(0);
         return Strip(row,true);
     }
+    void RefreshPlacement()
+    {
+        var live=Desk.Data.Monitor;
+        if(!editedDisplay)display.IsChecked=draft.Enabled=live.Enabled;
+        if(!editedFold)draft.Fold=live.Fold;
+        if(!resetPosition)draft.Positioned=live.Positioned;
+        if(!editedWidth)widthSlider.Value=draft.Width=live.Width;
+        draft.CustomHeight=live.CustomHeight;
+        draft.X=live.X;draft.Y=live.Y;
+        Redraw();
+    }
+    MonitorOptions Merged()
+    {
+        // The desktop widget, its context menu and layout restore can all
+        // change live options while this draft is open. Keep untouched fields.
+        var next=Desk.Data.Monitor.Copy();
+        if(editedDisplay)next.Enabled=draft.Enabled;
+        if(editedFold)next.Fold=draft.Fold;
+        if(initial.Compact!=draft.Compact)next.Compact=draft.Compact;
+        if(initial.Borderless!=draft.Borderless)next.Borderless=draft.Borderless;
+        if(initial.ClearPanel!=draft.ClearPanel)next.ClearPanel=draft.ClearPanel;
+        if(initial.UseAccent!=draft.UseAccent)next.UseAccent=draft.UseAccent;
+        if(initial.ClickThrough!=draft.ClickThrough)next.ClickThrough=draft.ClickThrough;
+        if(initial.Locked!=draft.Locked&&!Desk.Data.Locked)next.Locked=draft.Locked;
+        if(editedWidth)next.Width=draft.Width;
+        if(initial.Alpha!=draft.Alpha)next.Alpha=draft.Alpha;
+        if(initial.Period!=draft.Period)next.Period=draft.Period;
+        if(initial.Mask!=draft.Mask)next.Mask=draft.Mask;
+        if(initial.Drives!=draft.Drives)next.Drives=draft.Drives;
+        if(initial.DiskSelection!=draft.DiskSelection)next.DiskSelection=draft.DiskSelection;
+        if(resetPosition&&!next.Locked&&!Desk.Data.Locked)next.Positioned=false;
+        return next;
+    }
     void Save()
     {
-        if(preview||saving||draft.Mask==0)return;
+        if(current!=this||saving||draft.Mask==0)return;
         saving=true;
-        try{Desk.SetMonitor(draft);window.DialogResult=true;}
+        try{Desk.SetMonitor(Merged());window.Close();}
         catch(Exception e){saving=false;Desk.Warn(e.GetBaseException().Message);}
     }
 
@@ -187,8 +232,9 @@ internal sealed class MeterPanel
         var row=Art.GridOf(-1,0);row.Margin=new Thickness(0,10,0,0);
         Art.Put(row,status,0);
         fold=Art.Put(row,Art.Button("",delegate{
+            editedFold=true;
             draft.Fold=!draft.Fold;
-            if(!draft.Fold){draft.Enabled=true;display.IsChecked=true;}
+            if(!draft.Fold){editedDisplay=true;draft.Enabled=true;display.IsChecked=true;}
             Redraw();
         }),1);
         fold.Height=28;fold.Padding=new Thickness(10,0,10,0);fold.FontSize=12;
@@ -209,7 +255,7 @@ internal sealed class MeterPanel
         Art.Put(caption,frequency,2).Margin=new Thickness(0,0,8,0);
         Art.Put(caption,Art.Icon(23,Art.Ink,16),3);
         surface.Children.Add(plate);surface.Children.Add(ink);
-        ink.Children.Add(view);ink.Children.Add(caption);
+        viewport.Content=view;ink.Children.Add(viewport);ink.Children.Add(caption);
         var fit=new Viewbox{Child=surface,Margin=new Thickness(12,9,12,9),Stretch=Stretch.Uniform,
             StretchDirection=StretchDirection.DownOnly,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center};
         mat.Children.Add(fit);
@@ -251,10 +297,11 @@ internal sealed class MeterPanel
         var badge=new StackPanel{Orientation=Orientation.Horizontal};
         minimum.Margin=new Thickness(0,0,13,0);badge.Children.Add(minimum);badge.Children.Add(count);
         Section("01","监控项目",badge);
-        var grid=new UniformGrid{Rows=2,Columns=4,Margin=new Thickness(-3,0,-3,0)};
+        var grid=new UniformGrid{Columns=3,Margin=new Thickness(-3,0,-3,0)};
         for(int i=0;i<metrics.Length;i++){
             int id=i;
             var button=metrics[i]=Art.Button("",()=>Choose(id));
+            if(i==8)button.ToolTip="读取 Windows 的 ECTZ 热区温度，和 CPU 温度分开显示。";
             button.Height=31;button.Margin=new Thickness(3);button.Padding=new Thickness(3,0,3,0);button.BorderThickness=new Thickness(1);
             grid.Children.Add(button);
         }
@@ -269,7 +316,10 @@ internal sealed class MeterPanel
         var periods=new[]{1,2,5};
         controls.Children.Add(Dialogs.Row("刷新间隔",Dialogs.Segment(new[]{"1 秒","2 秒","5 秒"},Array.IndexOf(periods,draft.Period),i=>{draft.Period=periods[i];Redraw();})));
         Section("02","外观",Dialogs.Segment(new[]{"紧凑","详细"},draft.Compact?0:1,i=>{draft.Compact=i==0;Redraw();}));
-        Range("面板宽度",230,415,draft.Width,widthText,n=>{draft.Width=n;Redraw();});
+        widthSlider=Range("面板宽度",MonitorOptions.MinWidth,MonitorOptions.MaxWidth,draft.Width,widthText,n=>{
+            if(n!=draft.Width){editedWidth=true;draft.Width=n;Redraw();}
+        });
+        widthSlider.ToolTip="拖动桌面组件右下角可调整宽高，右键选择“恢复自动尺寸”。";
         opacity=Range("背景不透明度",5,90,(int)Math.Round(draft.Alpha*100/255.0),alphaText,
             n=>{draft.Alpha=(int)Math.Round(255.0*n/100.0);Redraw();});
         Pair("无边框",draft.Borderless,on=>{draft.Borderless=on;Redraw();},
@@ -281,7 +331,8 @@ internal sealed class MeterPanel
         passNote.TextWrapping=TextWrapping.Wrap;passNote.Margin=new Thickness(0,1,0,7);controls.Children.Add(passNote);
         var pos=Art.GridOf(-1,0);
         Art.Put(pos,location,0);
-        reset=Art.Put(pos,Art.Button("恢复自动位置",()=>{draft.Positioned=false;Redraw();},false,29),1);
+        reset=Art.Put(pos,Art.Button("恢复自动位置",()=>{resetPosition=true;draft.Positioned=false;Redraw();},false,29),1);
+        AutomationProperties.SetName(reset,"恢复自动位置");
         reset.Height=29;reset.Padding=new Thickness(9,0,9,0);
         controls.Children.Add(pos);
     }
@@ -301,7 +352,7 @@ internal sealed class MeterPanel
             if((draft.Mask&~48)==0){
                 // With only disk metrics remaining, removing them should never
                 // quietly subscribe to a different sensor.
-                draft.Enabled=false;display.IsChecked=false;
+                editedDisplay=true;draft.Enabled=false;display.IsChecked=false;
                 Redraw();return;
             }
             draft.Mask&=~48;
@@ -366,11 +417,12 @@ internal sealed class MeterPanel
             row.Children.Add(label);button.Content=row;
             AutomationProperties.SetName(button,labels[i]+(on?" 已选":" 未选"));
         }
-        count.Text=selected.ToString("00")+" / 08";
-        thermalHint.Visibility=(draft.Mask&192)==0?Visibility.Collapsed:Visibility.Visible;
+        count.Text=selected.ToString("00")+" / "+metrics.Length.ToString("00");
+        thermalHint.Visibility=(draft.Mask&448)==0?Visibility.Collapsed:Visibility.Visible;
         thermalHint.Text=((draft.Mask&64)!=0?"CPU 需要本机提供温度传感器。":"")+
             ((draft.Mask&128)!=0?"GPU 优先读取 NVIDIA 驱动。":"")+
-            "无读数时显示 —，支持 HWiNFO 共享内存或 LibreHardwareMonitor。";
+            ((draft.Mask&256)!=0?"EC 热区取自 Windows ECTZ，和 CPU 温度分开显示。":"")+
+            "无读数时显示 —。";
     }
     void Redraw()
     {
@@ -379,26 +431,34 @@ internal sealed class MeterPanel
         alphaText.Text=draft.ClearPanel?"0 %":Math.Round(draft.Alpha*100/255.0)+" %";
         opacity.IsEnabled=!draft.ClearPanel;opacity.Opacity=draft.ClearPanel?.38:1;
         passNote.Foreground=Art.Solid(draft.ClickThrough?Lab.Orange:Art.Muted);
-        passNote.Text=draft.ExpandedHeight>SystemParameters.WorkArea.Height?
-            (draft.ClickThrough?"监控超出工作区。请先关闭鼠标穿透以使用滚轮，或减少显示项目。":"监控超出工作区，可用滚轮查看下方指标。"):
-            "穿透后鼠标可直接操作壁纸，可从托盘重新打开监控设置。";
+        passNote.Text=draft.NaturalHeight>Math.Min(draft.ExpandedHeight,SystemParameters.WorkArea.Height)?
+            (draft.ClickThrough?"请关闭鼠标穿透以滚动查看其余指标，或减少显示项目。":"滚轮可查看更多指标。拖动桌面组件右下角可调整宽高。"):
+            draft.ClickThrough?"鼠标可直接操作壁纸，可从托盘重新打开监控设置。":
+            "拖动桌面组件右下角调整宽高，右键选择“恢复自动尺寸”。";
         reset.IsEnabled=draft.Positioned&&!draft.Locked&&!Desk.Data.Locked;
         location.Text=draft.Positioned?"手动定位   "+draft.X+" , "+draft.Y:"自动定位";
         fold.Content=draft.Fold?"展开并恢复采集":"收起并暂停采集";
         fold.Foreground=Art.Solid(draft.Fold?Art.Mint:Art.Ink);
         hint.Text=!draft.Enabled?"保存后隐藏监控，保留所有设置":draft.Fold?"保存后收起监控，暂停采集":Desk.Hidden?"显示整理框后恢复监控和采集":"保存后更新桌面监控";
-        surface.Width=draft.Width;
-        surface.Height=draft.Height;
-        size.Text=draft.Width+" × "+draft.Height+" DIP";
+        // Bound the preview even for a large, manually resized widget.
+        // Keep the title fixed and allow scrolling through every metric.
+        double height=draft.Fold?draft.Height:Math.Max(draft.MinHeight,draft.Height);
+        surface.Width=Math.Min(draft.Width,450);
+        surface.Height=Math.Min(height,narrow?240:420);
+        size.Text=draft.Width+" × "+height+" DIP";
+        size.ToolTip=surface.Width<draft.Width||surface.Height<height?"预览按可用空间显示，标注为桌面设置尺寸。":null;
         caption.Height=draft.Fold?29:draft.Compact?24:33;
         if(caption.Children.Count==5)caption.Children.RemoveAt(4);
         Art.Put(caption,Art.Icon(draft.Fold?12:13,Art.Ink,15),4);
         frequency.Text=draft.Fold?"已暂停":draft.Period+" S";
-        view.Visibility=draft.Fold?Visibility.Collapsed:Visibility.Visible;
-        view.Margin=new Thickness(10,draft.Compact?26:35,10,0);
-        view.Height=MonitorView.BodyHeight(draft.Mask,draft.Compact,draft.Drives);
+        bool scroll=!draft.Fold&&surface.Height<draft.NaturalHeight;
+        viewport.Visibility=draft.Fold?Visibility.Collapsed:Visibility.Visible;
+        viewport.IsHitTestVisible=scroll;
+        viewport.VerticalScrollBarVisibility=scroll?ScrollBarVisibility.Auto:ScrollBarVisibility.Disabled;
+        viewport.Margin=new Thickness(10,draft.Compact?26:35,scroll?3:10,draft.Compact?5:10);
         MonitorView.PaintSurface(draft,plate,ink,caption,view);
         UpdateValues();
+        if(!draft.Fold)draft.FitRows(view,surface.Height-(draft.Compact?31:45));
     }
     void UpdateValues()
     {

@@ -8,6 +8,10 @@ public class Layout {
     [XmlElement("Box")] public List<Box> Boxes = new List<Box>();
     [XmlArrayItem("Item")] public List<string> Loose = new List<string>();
     [XmlElement("Spot")] public List<DesktopSpot> Spots=new List<DesktopSpot>();
+    // Empty indices in the manual left strip. Neither files nor placeholders
+    // are duplicated in the saved layout. Older layouts start with no gaps.
+    [XmlElement("LeftGap")] public List<int> LeftGaps=new List<int>();
+    [XmlIgnore] internal List<string> PreviousLeft;
     [XmlAttribute] public bool Managed=true;
     [XmlAttribute] public bool Locked,Hover,Auto,Dbl,Arrows,SearchButton,Blur;
     [XmlAttribute] public int DblScope; // 0 desktop, 1 frames, 2 both

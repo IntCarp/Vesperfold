@@ -328,11 +328,12 @@ internal sealed class SceneHost:IDisposable {
     [DllImport("kernel32",CharSet=CharSet.Unicode)] static extern IntPtr GetModuleHandleW(string name);
     delegate IntPtr Procedure(IntPtr hwnd,uint msg,IntPtr w,IntPtr l);
     static readonly Procedure proc=DefWindowProcW;
-    static IntPtr host;
+    static IntPtr host,view;
     static readonly IntPtr instance=GetModuleHandleW(null);
     static readonly string[] classes={"Progman","SHELLDLL_DefView","VesperfoldFixtureApp"};
     int registered;
     internal static IntPtr Shell {get{return IsolatedOle.Own(host)?host:IntPtr.Zero;}}
+    internal static IntPtr View {get{return IsolatedOle.Own(view)?view:IntPtr.Zero;}}
     static IntPtr Make(string cls,uint ex,uint style,IntPtr parent,Area area){
         var h=CreateWindowExW(ex,cls,"",style,parent==IntPtr.Zero?area.X:0,parent==IntPtr.Zero?area.Y:0,
             area.Width,area.Height,parent,IntPtr.Zero,instance,IntPtr.Zero);
@@ -350,7 +351,7 @@ internal sealed class SceneHost:IDisposable {
                 registered++;
             }
             host=Make(classes[0],0x08000080,0x80000000,IntPtr.Zero,area);
-            var view=Make(classes[1],0,0x50000000,host,area);
+            view=Make(classes[1],0,0x50000000,host,area);
             Make("SysListView32",0,0x40000000,view,area);
             if(!SetWindowPos(host,(IntPtr)1,0,0,0,0,0x253))throw new Win32Exception();
             IsolatedOle.Check(NativeLayer.DropHost()==host,"shell-shaped fixture has a visible view and a hidden mock icon list");
@@ -367,6 +368,28 @@ internal sealed class SceneHost:IDisposable {
     }
     internal static void RaiseIcon(IntPtr own){
         if(!IsolatedOle.Own(own)||!SetWindowPos(own,IntPtr.Zero,0,0,0,0,0x213))throw new InvalidOperationException("test order");
+    }
+    internal static void Below(IntPtr own,IntPtr neighbour){
+        if(!IsolatedOle.Own(own)||!IsolatedOle.Own(neighbour)||own==neighbour||
+            !SetWindowPos(own,neighbour,0,0,0,0,0x213))throw new InvalidOperationException("isolated neighbour order");
+    }
+    internal static void LowerDesktop(){
+        if(Shell==IntPtr.Zero||!SetWindowPos(host,(IntPtr)1,0,0,0,0,0x213))
+            throw new InvalidOperationException("isolated shell reset");
+    }
+    internal static bool Adjacent(IntPtr high,IntPtr low){
+        return IsolatedOle.Own(high)&&IsolatedOle.Own(low)&&GetWindow(low,3)==high;
+    }
+    internal static bool NotTopmost(IntPtr own){
+        return IsolatedOle.Own(own)&&(GetWindowLongW(own,-20)&8)==0;
+    }
+    internal sealed class HiddenNeighbour:IDisposable {
+        internal readonly IntPtr Handle;
+        internal HiddenNeighbour(){
+            if(Shell==IntPtr.Zero)throw new InvalidOperationException("private desktop required");
+            Handle=Make(classes[2],0,0x80000000,IntPtr.Zero,new Area(0,0,2,2));
+        }
+        public void Dispose(){DestroyWindow(Handle);}
     }
     internal static void MoveLocal(IntPtr own,Pixel position,bool requestTop){
         if(!IsolatedOle.Own(own)||!SetWindowPos(own,IntPtr.Zero,position.X,position.Y,0,0,requestTop?0x211u:0x215u))
@@ -392,7 +415,7 @@ internal sealed class SceneHost:IDisposable {
         public void Dispose(){DestroyWindow(Handle);}
     }
     public void Dispose(){
-        if(host!=IntPtr.Zero){DestroyWindow(host);host=IntPtr.Zero;}
+        if(host!=IntPtr.Zero){DestroyWindow(host);host=view=IntPtr.Zero;}
         while(registered>0)UnregisterClassW(classes[--registered],instance);
     }
 }
@@ -401,6 +424,13 @@ internal sealed partial class DesktopDrop {
     internal IntPtr SurfaceAt(Pixel point){
         if(!IsolatedOle.Safe()||!NativeLayer.CheckDrops(host,handles))return IntPtr.Zero;
         return surfaces.Single(s=>{var area=s.Area;return area.Contains(point);}).Handle;
+    }
+}
+
+internal sealed partial class DesktopActions {
+    internal static bool EmptyForGesture(Pixel at){
+        if(!Desk.Testing||!IsolatedOle.Safe()||SceneHost.Shell==IntPtr.Zero)throw new InvalidOperationException();
+        return Blank(new Point(at.X,at.Y));
     }
 }
 
@@ -425,6 +455,46 @@ internal static partial class Desk {
             f.Top=Dip(f.Placed?f.Positioned.Y:f.Model==null?area.Top+PX(6):f.Model.Y);
         }
         FrameDropCheck.Pump();Order();
+    }
+    static void DesktopPairs(Area area){
+        var frame=windows.Single(w=>w.Model!=null);
+        Pixel corner=ScreenPixel(frame,new Point(frame.Width-1,frame.Height-1));
+        CheckDrop(WaitHit(()=>IsolatedOle.WindowFromPoint(corner)==frame.Hwnd)&&!DesktopActions.EmptyForGesture(corner),
+            "a transparent borderless resize corner remains a native hit and cannot hide the desktop");
+        var blank=new Pixel(area.Left+area.Width/2,area.Top+area.Height/2);
+        CheckDrop(IsolatedOle.WindowFromPoint(blank)==SceneHost.View&&DesktopActions.EmptyForGesture(blank),
+            "the real empty desktop path recognizes the isolated DefView");
+        bool previous=Data.Dbl;
+        int scope=Data.DblScope;
+        SetDoubleClick(true,0);
+        MeterPanel.Open();
+        var panel=Application.Current.Windows.Cast<Window>().Single(w=>w.Title.Contains("系统监控"));
+        try{
+            CheckDrop(panel.IsVisible&&IsolatedOle.Own(new WindowInteropHelper(panel).Handle)&&
+                !ComponentDispatcher.IsThreadModal&&AllowsGesture(false),"open monitor settings keep desktop gestures available");
+            var pair=new DesktopActions.Gesture();
+            int distance=DesktopActions.ClickDistance(4,Scale);
+            for(int cycle=0;cycle<4;cycle++){
+                int fires=0;
+                for(int i=0;i<4;i++){
+                    int stamp=cycle*300+i*45;
+                    int x=blank.X+(i>=2?3:0);
+                    var hit=DesktopActions.EmptyForGesture(new Pixel(x,blank.Y))?DesktopTarget(x,blank.Y):IntPtr.Zero;
+                    bool fire=pair.AddRaw(i%2==0?1:2,new DesktopActions.Point(x,blank.Y),
+                        stamp,stamp+60,500,false,false,hit,distance,distance,distance,distance);
+                    if(i==1)pair.Move(new DesktopActions.Point(x+24,blank.Y),distance,distance);
+                    if(fire){fires++;BlankDoubleClick();}
+                }
+                CheckDrop(fires==1&&Hidden==(cycle%2==0)&&clean==Hidden&&panel.IsVisible,
+                    "one desktop toggle per pair with open settings, cycle "+(cycle+1));
+                if(!Hidden){
+                    foreach(var window in windows)window.Build();
+                    ShowScene(area);
+                    CheckDrop(WaitHit(()=>IsolatedOle.WindowFromPoint(corner)==frame.Hwnd),
+                        "restoring the workspace exposes the resize corner");
+                }
+            }
+        }finally{panel.Close();SetDoubleClick(previous,scope);}
     }
     static void CheckOrdinaryWindow(Frame icon,Frame frame,Pixel at){
         int rechecks=0;
@@ -467,6 +537,67 @@ internal static partial class Desk {
         }
         FrameDropCheck.Pump();
     }
+    static void CheckDesktopRecovery(Frame icon,Frame frame,Pixel at){
+        Console.WriteLine("TEST a raised desktop with a hidden non-topmost predecessor");
+        IntPtr host=SceneHost.Shell,view=SceneHost.View;
+        var header=ScreenPixel(frame,new Point(frame.Width*.45,17));
+        var gap=ScreenPixel(frame,frame.DropBlank);
+        var before=Encode(Data);
+        Func<bool> restored=()=>SceneHost.Above(frame.Hwnd,icon.Hwnd)&&
+            windows.All(f=>SceneHost.Above(f.Hwnd,host)&&SceneHost.NoActivate(f.Hwnd))&&
+            SceneHost.NotTopmost(host)&&IsolatedOle.WindowFromPoint(header)==frame.Hwnd&&
+            IsolatedOle.WindowFromPoint(gap)==view;
+        using(var helper=new SceneHost.HiddenNeighbour()){
+            var hidden=helper.Handle;
+            NativeLayer.Recheck=Order;
+            try{
+                // Only the test Progman is moved. Leave every Vesperfold HWND
+                // visible, as happens when the shell jumps above the icons.
+                CheckDrop(SceneHost.ActivateLocal(host),"activate only the isolated Progman");
+                SceneHost.RaiseIcon(hidden);
+                SceneHost.Below(host,hidden);
+                CheckDrop(SceneHost.Adjacent(hidden,host)&&!IsolatedOle.IsWindowVisible(hidden)&&
+                    SceneHost.NotTopmost(hidden)&&windows.All(f=>IsolatedOle.IsWindowVisible(f.Hwnd)&&SceneHost.Above(host,f.Hwnd))&&
+                    IsolatedOle.WindowFromPoint(header)==view&&IsolatedOle.WindowFromPoint(at)==view,
+                    "DefView covers all still-visible frames and icons beneath the hidden neighbour");
+                CheckDrop(NativeLayer.InsertionAfter(host,IntPtr.Zero)==hidden,
+                    "prefer the hidden ordinary neighbour over HWND_TOP");
+                Order();
+                CheckDrop(WaitHit(()=>restored()&&SceneHost.Above(hidden,frame.Hwnd)&&
+                    SceneHost.ActiveLocal(host)&&IsolatedOle.WindowFromPoint(at)==icon.Hwnd),
+                    "restore the frame and icon under the hidden neighbour without activating either");
+                using(var app=new SceneHost.OrdinaryWindow(at)){
+                    IntPtr normal=app.Handle;
+                    CheckDrop(SceneHost.ActivateLocal(normal),"activate the ordinary local test window");
+                    Func<bool> stable=()=>restored()&&SceneHost.ActiveLocal(normal)&&
+                        SceneHost.Above(normal,frame.Hwnd)&&IsolatedOle.WindowFromPoint(at)==normal;
+                    SceneHost.Below(hidden,normal);
+                    SceneHost.Below(host,hidden);
+                    CheckDrop(SceneHost.Adjacent(hidden,host)&&NativeLayer.InsertionAfter(host,normal)==hidden&&
+                        IsolatedOle.WindowFromPoint(header)==view,"hidden neighbour wins even with a visible application");
+                    Order();
+                    CheckDrop(WaitHit(()=>stable()&&SceneHost.Above(hidden,frame.Hwnd)),
+                        "repair stays below both the hidden neighbour and the overlapping application");
+                    SceneHost.Below(host,normal);
+                    CheckDrop(SceneHost.Adjacent(normal,host)&&NativeLayer.InsertionAfter(host,normal)==normal,
+                        "a visible ordinary predecessor remains the insertion anchor");
+                    Order();
+                    CheckDrop(WaitHit(stable),"normal fallback keeps the application over the icon");
+                    SceneHost.Below(host,frame.Hwnd);
+                    CheckDrop(SceneHost.Above(frame.Hwnd,host)&&SceneHost.Above(host,icon.Hwnd),
+                        "partial shell promotion covers just the lower icon band");
+                    Order();
+                    CheckDrop(WaitHit(stable),"repair the icon band without lifting the transparent frame");
+                    SceneHost.LowerDesktop();
+                    FrameDropCheck.Pump();Order();FrameDropCheck.Pump();Order();
+                    CheckDrop(stable()&&!IsolatedOle.IsWindowVisible(hidden)&&SceneHost.NotTopmost(hidden),
+                        "desktop returns to the bottom with no activation, topmost promotion or revealed helper");
+                }
+            }finally{NativeLayer.Recheck=null;}
+        }
+        CheckDrop(WaitHit(()=>restored()&&IsolatedOle.WindowFromPoint(at)==icon.Hwnd)&&before.SequenceEqual(Encode(Data)),
+            "closing the ordinary application exposes the icon and preserves the saved layout");
+    }
     internal static void SceneRun(){
         CheckDrop(Testing&&IsolatedOle.Safe()&&windows.Count==0,"desktop coordinate test is isolated");
         var area=Forms.Screen.PrimaryScreen.WorkingArea;
@@ -477,6 +608,7 @@ internal static partial class Desk {
             var box=new Box{Name="透明目标",X=area.Right-PX(250),Y=area.Top+PX(22),W=PX(225),H=PX(198)};
             Data.Boxes.Add(box);
             Reconcile();Refresh();ShowScene(area);
+            DesktopPairs(area);
             var initial=Encode(Data);
             var slots=new System.Collections.Generic.List<Area>();
             int cw=Frame.CellWidth,ch=Frame.CellHeight;
@@ -516,7 +648,11 @@ internal static partial class Desk {
             CheckDrop(SceneHost.ActivateLocal(app.Handle)&&WaitHit(()=>SceneHost.Above(app.Handle,frame.Hwnd)&&
                 IsolatedOle.WindowFromPoint(cover)==app.Handle),"ordinary window overlaps the body and remains active");
             NativeLayer.Recheck=Order;
-            try{frame.TestSearch(app.Handle,cover);}
+            try{
+                frame.TestSearch(app.Handle,cover);
+                var header=ScreenPixel(frame,new Point(frame.Width*.4,16));
+                NativeFileMenu.TestDismissal(frame.Hwnd,app.Handle,cover,header,area);
+            }
             finally{NativeLayer.Recheck=null;}
         }
         CheckDrop(Testing&&before.SequenceEqual(Encode(Data))&&!HasUndo,"search preserves the layout without adding undo history");
@@ -538,7 +674,10 @@ internal static partial class Desk {
             NativeLayer.LowerIcons(new[]{source.Hwnd});
             CheckDrop(SceneHost.Above(frame.Hwnd,source.Hwnd)&&SceneHost.Above(source.Hwnd,host),
                 "LowerIcons puts the real icon HWND below the frame and above the synthetic shell");
-            if(!intoFrame)CheckOrdinaryWindow(source,frame,start);
+            if(!intoFrame){
+                CheckOrdinaryWindow(source,frame,start);
+                CheckDesktopRecovery(source,frame,start);
+            }
         }
         CheckDrop(WaitHit(()=>IsolatedOle.WindowFromPoint(start)==source.Hwnd&&NativeLayer.BareDesktop(end.X,end.Y)),
             "starting icon is targetable and destination passes through at rest");
@@ -655,5 +794,121 @@ internal sealed partial class Frame {
         FrameDropCheck.Pump();
         IsolatedOle.Check(escape.Handled&&!FrameSearching&&title.IsVisible&&visible.Count==2&&
             Keyboard.FocusedElement!=input&&covered(),"Esc restores the original view and releases the search input");
+    }
+}
+
+// Track a real Win32 popup on the worker's private desktop. No Shell command,
+// register-for-input call, device input or pointer movement is involved.
+internal static partial class NativeFileMenu {
+    delegate void MenuTick(IntPtr h,uint msg,UIntPtr id,uint time);
+    [DllImport("user32",EntryPoint="SetTimer")] static extern UIntPtr FixtureTimer(IntPtr h,UIntPtr id,uint ms,MenuTick tick);
+    [DllImport("user32",EntryPoint="KillTimer")] static extern bool StopFixtureTimer(IntPtr h,UIntPtr id);
+    [StructLayout(LayoutKind.Sequential)] struct MenuRect { public int L,T,R,B; }
+    [DllImport("user32",EntryPoint="GetMenuItemRect")] static extern bool ItemBounds(IntPtr owner,IntPtr menu,uint item,out MenuRect rect);
+    static bool MenuPoint(IntPtr menu,out Pixel point){
+        MenuRect r;
+        point=Pixel.Empty;
+        if(!ItemBounds(IntPtr.Zero,menu,0,out r)||r.L>=r.R||r.T>=r.B)return false;
+        point=new Pixel((r.L+r.R)/2,(r.T+r.B)/2);
+        return IsolatedOle.Own(IsolatedOle.WindowFromPoint(point));
+    }
+    static void MenuKey(IntPtr h,int key,bool mnemonic=false){
+        if(!IsolatedOle.Own(h)||!IsolatedOle.PostMessageW(h,mnemonic?0x102:0x100,(IntPtr)key,(IntPtr)1))
+            throw new InvalidOperationException("isolated menu input");
+    }
+    internal static void TestDismissal(IntPtr owner,IntPtr other,Pixel cover,Pixel frame,Area work){
+        if(!Desk.Testing||!IsolatedOle.Safe()||!IsolatedOle.Own(owner)||!IsolatedOle.Own(other)||
+            SceneHost.Shell==IntPtr.Zero||Desk.Actions!=null)throw new InvalidOperationException("private menu fixture");
+        var source=HwndSource.FromHwnd(owner);
+        var blank=new Pixel(work.Left+15,work.Bottom-15);
+        foreach(var path in new[]{"app","frame","escape","command","blank","desktop","shell"}){
+            using(var session=new Session()){
+                IntPtr sub=IntPtr.Zero;
+                if(path=="shell"){
+                    // The executable belongs to this ephemeral test process.
+                    // Bind the actual Shell menu, then cancel it without invoking any verb.
+                    var fixture=Assembly.GetExecutingAssembly().Location;
+                    IsolatedOle.Check(session.Build(owner,new[]{fixture},true,false),"Shell creates a native file popup on the isolated desktop");
+                }else{
+                    session.Menu=CreatePopupMenu();
+                    sub=CreatePopupMenu();
+                    if(session.Menu==IntPtr.Zero||sub==IntPtr.Zero||
+                    !AppendMenu(sub,0,(UIntPtr)101,"Second level")||
+                    !AppendMenu(session.Menu,0x10,new UIntPtr((ulong)sub.ToInt64()),"&Submenu")||
+                    !AppendMenu(session.Menu,0,(UIntPtr)102,"&Local test only"))
+                        throw new Win32Exception();
+                }
+                int tick=0,step=0;
+                bool kept=false,subKept=false,attempted=false;
+                IntPtr temporary=IntPtr.Zero,popup=IntPtr.Zero;
+                Exception error=null;
+                MenuTick pulse=delegate{
+                    try{
+                        if(++tick>70)throw new TimeoutException("popup "+path+" step="+step);
+                        if(!session.Presented||!session.Tracking)return;
+                        IntPtr current=session.PopupOwner;
+                        if(current==IntPtr.Zero)current=owner;
+                        if(!IsolatedOle.Own(current))throw new InvalidOperationException("unexpected popup owner");
+                        temporary=current;
+                        Pixel p;
+                        if(step==0){
+                            if(!MenuPoint(session.Menu,out p))return;
+                            if(!session.OverMenu(p.X,p.Y))throw new InvalidOperationException("native menu not recognized");
+                            popup=IsolatedOle.WindowFromPoint(p);
+                            session.PressAt(p.X,p.Y);
+                            step=1;return;
+                        }
+                        if(step==1){
+                            kept=true;
+                            if(path=="escape"||path=="command"){
+                                attempted=true;
+                                if(path=="command")MenuKey(popup,'l',true);
+                                else MenuKey(popup,0x1b);
+                                step=4;return;
+                            }
+                            if(path=="desktop"){
+                                MenuKey(popup,'s',true);
+                                step=2;return;
+                            }
+                            step=3;
+                        }
+                        if(step==2){
+                            if(!MenuPoint(sub,out p))return;
+                            if(IsolatedOle.WindowFromPoint(p)==popup||!session.OverMenu(p.X,p.Y))
+                                throw new InvalidOperationException("real submenu is outside");
+                            session.PressAt(p.X,p.Y);step=3;return;
+                        }
+                        if(step==3){
+                            subKept=path=="desktop";
+                            bool onDesktop=path=="desktop"||path=="blank"||path=="shell";
+                            var target=onDesktop?blank:path=="app"?cover:frame;
+                            var hit=IsolatedOle.WindowFromPoint(target);
+                            var expected=onDesktop?SceneHost.View:path=="app"?other:owner;
+                            if(hit!=expected||session.OverMenu(target.X,target.Y))
+                                throw new InvalidOperationException("wrong outside target "+path+" "+hit+" / "+expected);
+                            attempted=true;step=4;
+                            if(path=="blank"||path=="shell"){
+                                // Exercise the same scheduling as DesktopActions' queued Raw Input press.
+                                source.Dispatcher.BeginInvoke(DispatcherPriority.Input,
+                                    new Action(()=>session.PressAt(target.X,target.Y)));
+                            }else session.PressAt(target.X,target.Y);
+                        }
+                    }catch(Exception e){error=e;EndMenu();}
+                };
+                UIntPtr timer=FixtureTimer(IntPtr.Zero,UIntPtr.Zero,27,pulse);
+                if(timer==UIntPtr.Zero)throw new Win32Exception();
+                uint command;
+                try{command=session.Track(source,new Point{X=work.Left+work.Width/2,Y=work.Top+work.Height/3});}
+                finally{StopFixtureTimer(IntPtr.Zero,timer);GC.KeepAlive(pulse);}
+                if(error!=null)throw error;
+                IsolatedOle.Check(kept&&attempted&&session.Presented&&!session.Tracking&&
+                    command==(path=="command"?102u:0u),"Tracked Win32 popup handles "+path+" and exits exactly once");
+                if(path=="desktop")IsolatedOle.Check(subKept,"a native submenu remains open until a desktop press");
+                IsolatedOle.Check(SceneHost.Above(other,owner)&&SceneHost.NoActivate(owner)&&SceneHost.NotTopmost(owner)&&
+                    temporary!=owner&&!IsolatedOle.Own(temporary)&&session.PopupOwner==IntPtr.Zero,
+                    "no lifted icon or leaked menu host after "+path);
+            }
+        }
+        Console.WriteLine("COMPLETE isolated native popups, submenu, outside dismissal and keyboard");
     }
 }

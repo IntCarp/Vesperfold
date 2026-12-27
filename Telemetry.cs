@@ -54,6 +54,7 @@ internal sealed class MachineSample
     public string Drive="";
     public readonly Dictionary<string,VolumeSample> Volumes=new Dictionary<string,VolumeSample>(StringComparer.OrdinalIgnoreCase);
     public double CpuTemperature=double.NaN, GpuTemperature=double.NaN;
+    public double EcTemperature=double.NaN;
     public DateTime At=DateTime.Now;
 }
 
@@ -78,8 +79,20 @@ internal sealed class Telemetry : IDisposable
         public ulong In, Out;
         public Link(ulong down,ulong up){In=down;Out=up;}
     }
-    readonly CounterSet disk = new CounterSet(false);
+    enum Source { Disk, Gpu, EcZone }
+    readonly CounterSet disk = new CounterSet(Source.Disk);
     readonly Dictionary<char,CounterSet> volumes=new Dictionary<char,CounterSet>();
+    CounterSet ec;
+    void CloseEc()
+    {
+        if(ec!=null){ec.Dispose();ec=null;}
+    }
+    internal static double EcCelsius(double decikelvin)
+    {
+        // The high-precision ACPI value is an integer in tenths of a kelvin.
+        double value=(decikelvin-2731.5)/10.0;
+        return decikelvin==Math.Truncate(decikelvin)&&value>0&&value<=130?value:double.NaN;
+    }
     MeterHeat heat;
     int activeHeat;
     void CloseHeat()
@@ -94,7 +107,7 @@ internal sealed class Telemetry : IDisposable
             volumes[key].Dispose();volumes.Remove(key);
         }
     }
-    readonly CounterSet gpu = new CounterSet(true);
+    readonly CounterSet gpu = new CounterSet(Source.Gpu);
     Dictionary<ulong,Link> previous;
     bool disposed, timeValid, awakeValid, cpuValid;
     long lastTime;
@@ -112,7 +125,7 @@ internal sealed class Telemetry : IDisposable
         return true;
     }
 
-    // 1 CPU, 2 RAM, 4 GPU, 8 network, 16 I/O, 32 free space, 64/128 CPU/GPU temperature.
+    // 1 CPU, 2 RAM, 4 GPU, 8 network, 16 I/O, 32 free space, 64/128 CPU/GPU temperature, 256 EC zone.
     // Disabled rate sources discard their baselines. Re-enabling one never
     // averages in the inactive interval, and does not reset other sources.
     public MachineSample Read(int mask,Func<bool> cancelled=null){return Read(mask,cancelled,"");}
@@ -127,6 +140,7 @@ internal sealed class Telemetry : IDisposable
         if((mask&16)==0||drives.Length!=0)disk.Dispose();
         RetainReaders((mask&16)!=0?drives:"");
         if(activeHeat!=(mask&192))CloseHeat();
+        if((mask&256)==0)CloseEc();
         if((mask&2)!=0){
             if(Interrupted(cancelled))return result;
             try { Memory(result); } catch(Exception) { }
@@ -142,7 +156,7 @@ internal sealed class Telemetry : IDisposable
                     if(volumes.TryGetValue(letter,out missing)){missing.Dispose();volumes.Remove(letter);}
                     continue;
                 }
-                if((mask&16)!=0&&!volumes.ContainsKey(letter))volumes.Add(letter,new CounterSet(false,key));
+                if((mask&16)!=0&&!volumes.ContainsKey(letter))volumes.Add(letter,new CounterSet(Source.Disk,key));
                 if((mask&32)!=0)try{
                     ulong usable,total,free;
                     if(GetDiskFreeSpaceExW(key+"\\",out usable,out total,out free)&&total>0&&usable<=total){
@@ -161,6 +175,11 @@ internal sealed class Telemetry : IDisposable
                 activeHeat=mask&192;
                 heat.Read(activeHeat,cancelled,out result.CpuTemperature,out result.GpuTemperature);
             }catch(Exception){CloseHeat();}
+        }
+        if((mask&256)!=0){
+            if(Interrupted(cancelled))return result;
+            if(ec==null)ec=new CounterSet(Source.EcZone);
+            ec.Collect(result,false,Stopwatch.GetTimestamp(),cancelled);
         }
         if((mask&(1|4|8|16))==0)
         {
@@ -303,7 +322,7 @@ internal sealed class Telemetry : IDisposable
         value.Up=up/seconds;
     }
 
-    // Separate PDH queries keep a missing GPU provider from affecting disk I/O.
+    // Each source owns its PDH query. An absent source cannot disable another.
     sealed class CounterSet : IDisposable
     {
         const uint DoubleFormat=0x00000200 | 0x00008000; // DOUBLE | NOCAP100
@@ -321,14 +340,13 @@ internal sealed class Telemetry : IDisposable
             [FieldOffset(0)] public uint Status;
             [FieldOffset(8)] public double Value;
         }
-        readonly bool graphics;
+        readonly Source source;
         readonly string volume;
         IntPtr query,first,second;
         bool ready;
         long retry;
         int misses;
-        public CounterSet(bool forGraphics):this(forGraphics,null){}
-        public CounterSet(bool forGraphics,string drive){graphics=forGraphics;volume=drive;}
+        public CounterSet(Source kind,string drive=null){source=kind;volume=drive;}
 
         IntPtr Add(string name)
         {
@@ -338,7 +356,10 @@ internal sealed class Telemetry : IDisposable
         bool Open()
         {
             if(PdhOpenQueryW(null,IntPtr.Zero,out query)!=0)return false;
-            if(graphics)first=Add(@"\GPU Engine(*)\Utilization Percentage");
+            if(source==Source.Gpu)first=Add(@"\GPU Engine(*)\Utilization Percentage");
+            // Bind the named ACPI EC zone only. Other board zones and the
+            // CPU package are separate measurements, never fallback sources.
+            else if(source==Source.EcZone)first=Add(@"\Thermal Zone Information(\_SB.ECTZ)\High Precision Temperature");
             else
             {
                 string device=volume==null?@"\PhysicalDisk(_Total)":@"\LogicalDisk("+volume+")";
@@ -351,10 +372,10 @@ internal sealed class Telemetry : IDisposable
         {
             return status<=1 && n>=0 && !Double.IsNaN(n) && !Double.IsInfinity(n);
         }
-        static double Rate(IntPtr counter)
+        static double CounterValue(IntPtr counter,uint format=DoubleFormat)
         {
             Formatted f;
-            if(counter==IntPtr.Zero || PdhGetFormattedCounterValue(counter,DoubleFormat,IntPtr.Zero,out f)!=0 ||
+            if(counter==IntPtr.Zero || PdhGetFormattedCounterValue(counter,format,IntPtr.Zero,out f)!=0 ||
                 !Valid(f.Status,f.Value))return double.NaN;
             return f.Value;
         }
@@ -425,16 +446,23 @@ internal sealed class Telemetry : IDisposable
                     if(cancelled!=null && cancelled())return;
                 }
                 if(PdhCollectQueryData(query)!=0){Backoff(now);return;}
+                if(source==Source.EcZone){
+                    // This is an instantaneous gauge. It has no rate warm-up.
+                    if(cancelled!=null && cancelled())return;
+                    value.EcTemperature=EcCelsius(CounterValue(first,DoubleFormat|0x1000)); // NOSCALE
+                    if(double.IsNaN(value.EcTemperature))Backoff(now);
+                    return;
+                }
                 if(!ready || reset){ready=true;return;}
                 if(cancelled!=null && cancelled())return;
                 bool missing;
-                if(graphics)
+                if(source==Source.Gpu)
                 {
                     value.Gpu=Gpu();missing=double.IsNaN(value.Gpu);
                 }
                 else
                 {
-                    double read=Rate(first),write=Rate(second);
+                    double read=CounterValue(first),write=CounterValue(second);
                     if(local==null){value.ReadRate=read;value.WriteRate=write;}
                     else{local.ReadRate=read;local.WriteRate=write;}
                     missing=double.IsNaN(read)&&double.IsNaN(write);
@@ -459,6 +487,6 @@ internal sealed class Telemetry : IDisposable
     {
         if(disposed)return;
         disposed=true;
-        gpu.Dispose();disk.Dispose();RetainReaders("");CloseHeat();previous=null;
+        gpu.Dispose();disk.Dispose();RetainReaders("");CloseHeat();CloseEc();previous=null;
     }
 }

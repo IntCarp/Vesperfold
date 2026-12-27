@@ -13,7 +13,7 @@ internal sealed class MonitorView : Grid
     static string Blue { get { return Art.Day?"#14658A":"#96D8EC"; } }
     static string Amber { get { return Art.Day?"#964407":"#FFBC7D"; } }
     const int HistoryLength=60;
-    static readonly string[] Names={"CPU","内存","GPU","网络","磁盘","系统盘","CPU 温度","GPU 温度"};
+    static readonly string[] Names={"CPU","内存","GPU","网络","磁盘","系统盘","CPU 温度","GPU 温度","EC 热区"};
     static readonly string[] Units={"B","KB","MB","GB","TB","PB","EB"};
     static readonly CultureInfo Numbers=CultureInfo.InvariantCulture;
     readonly List<Meter> meters=new List<Meter>();
@@ -91,7 +91,7 @@ internal sealed class MonitorView : Grid
     public static double BodyHeight(int mask,bool compact,string drives)
     {
         int count=0;
-        for(int bits=mask&255;bits!=0;bits&=bits-1)count++;
+        for(int bits=mask&MonitorOptions.AllMetrics;bits!=0;bits&=bits-1)count++;
         int extra=Math.Max(0,MeterDisks.Normalize(drives).Length-1);
         if((mask&16)!=0)count+=extra;
         if((mask&32)!=0)count+=extra;
@@ -100,7 +100,7 @@ internal sealed class MonitorView : Grid
     public void Render(IList<MachineSample> history,int mask,bool compact){Render(history,mask,compact,"");}
     public void Render(IList<MachineSample> history,int mask,bool compact,string drives)
     {
-        mask&=255;
+        mask&=MonitorOptions.AllMetrics;
         drives=(mask&48)!=0?MeterDisks.Normalize(drives):"";
         if(displayedDrives!=drives){
             displayedDrives=drives;
@@ -108,7 +108,7 @@ internal sealed class MonitorView : Grid
             AddRow(0,null);AddRow(1,null);AddRow(2,null);AddRow(3,null);
             if(drives.Length==0){AddRow(4,null);AddRow(5,null);}
             else foreach(char d in drives){AddRow(4,d+":");AddRow(5,d+":");}
-            AddRow(6,null);AddRow(7,null);
+            for(int i=6;i<Names.Length;i++)AddRow(i,null);
             shown=-1;
         }
         if(shown!=mask||dense!=compact){
@@ -146,7 +146,7 @@ internal sealed class MonitorView : Grid
             case 4:return second?s.WriteRate:s.ReadRate;
             case 5:return Ratio(s.DiskFree,s.DiskTotal);
             default:
-                double n=index==6?s.CpuTemperature:s.GpuTemperature;
+                double n=index==6?s.CpuTemperature:index==7?s.GpuTemperature:index==8?s.EcTemperature:double.NaN;
                 return n>0&&n<=130?n:Double.NaN;
         }
     }

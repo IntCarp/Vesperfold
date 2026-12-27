@@ -6,8 +6,13 @@ using System.Windows;
 using System.Windows.Threading;
 using System.Runtime.InteropServices;
 using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
+using RectPx=System.Drawing.Rectangle;
+using PosPx=System.Drawing.Point;
 
 // Independently compiled test assembly. This entry point never executes the
 // tray, the shell icon takeover, startup registration or desktop positioning.
@@ -63,6 +68,88 @@ internal static partial class Desk {
                 Verify(callbacks==0,"no delivery after rapid disable");
             }
         }
+    }
+    static void DragStep(MeterWindow window,string name,params object[] args){
+        typeof(MeterWindow).GetMethod(name,BindingFlags.Instance|BindingFlags.NonPublic).Invoke(window,args);
+    }
+    static void ResizeCheck(){
+        // Drive the real resize state machine after the capture boundary.
+        // No system input, capture, disk writes or native positioning here.
+        Testing=true;Data=new Layout{Managed=false,Locked=true};
+        var w=new MeterWindow(true);
+        try {
+            var old=Read(new MemoryStream(System.Text.Encoding.UTF8.GetBytes("<Layout><Monitor Width=\"310\" Mask=\"511\" /></Layout>"))).Monitor;
+            Verify(old.Width==310&&old.CustomHeight==0&&old.Height==old.NaturalHeight,"legacy monitor has automatic height");
+            Verify(!System.Text.Encoding.UTF8.GetString(Encode(Data)).Contains("CustomHeight"),"automatic height omitted in XML");
+            var config=new MonitorOptions{Width=1090,CustomHeight=-4};
+            config.Normalize();
+            Verify(config.Width==1090&&config.CustomHeight==0,"wide monitor supported and malformed height normalized");
+            var scale=Scale;
+            try{
+                foreach(double zoom in new[]{1d,1.25,1.5,1.75,2.0}){
+                    Scale=zoom;
+                    var work=new RectPx(-2560,-410,1999,1451);
+                    var first=new RectPx(-2351,-383,PX(261),PX(240));
+                    var max=MeterPlacement.Resize(work,first,9000,9000,config);
+                    var min=MeterPlacement.Resize(work,first,-9000,-9000,config);
+                    Verify(max.Location==first.Location&&work.Contains(max)&&work.Right-max.Right<=2&&work.Bottom-max.Bottom<=2&&
+                        PX(Math.Round(Dip(max.Width)))==max.Width&&PX(Math.Round(Dip(max.Height)))==max.Height,
+                        "anchored work area and exact DIP round-trip "+zoom);
+                    Verify(min.Location==first.Location&&min.Width==PX(MonitorOptions.MinWidth)&&min.Height==PX(config.MinHeight),
+                        "size floor on negative monitor "+zoom);
+                }
+            }finally{Scale=scale;}
+            var m=Data.Monitor;
+            m.Enabled=true;m.Mask=511;m.Locked=true;m.ClearPanel=true;m.Drives="CF";
+            w.Apply(m);w.Show();Flush();
+            var grip=Children<Border>(w).Single(b=>b.Cursor==Cursors.SizeNWSE);
+            Func<double,bool> hit=d=>ReferenceEquals(w.InputHitTest(new Point(w.ActualWidth-d,w.ActualHeight-d)),grip);
+            Verify(hit(.25)&&hit(21.9)&&grip.ActualWidth>=22&&grip.ActualHeight>=22&&
+                ((SolidColorBrush)grip.Background).Color.A>0,"clear background grip reaches both outside edges under both position locks");
+            var hatch=(System.Windows.Shapes.Path)grip.Child;
+            Verify(hatch.Data!=null&&((SolidColorBrush)hatch.Stroke).Color.A>0&&((SolidColorBrush)hatch.Stroke).Color.A<255,"visible translucent resize lines");
+            m.Fold=true;w.Apply(m);Flush();
+            Verify(!grip.IsVisible&&!hit(1)&&m.Height==33,"folded grip removed");
+            m.Fold=false;m.ClickThrough=true;w.Apply(m);Flush();
+            Verify(!grip.IsVisible&&!hit(1),"mouse pass-through removes sizing affordance");
+            m.ClickThrough=false;w.Apply(m);Flush();
+            var area=new RectPx(-PX(1450),-PX(190),PX(1320),PX(990));
+            var start=new RectPx(area.X+PX(22),area.Y+PX(31),PX(w.Width),PX(w.Height));
+            var pointer=new PosPx(start.Right-4,start.Bottom-6);
+            DragStep(w,"BeginDrag",true,pointer,start,area);
+            DragStep(w,"EndDrag",true);
+            Verify(!Busy&&!HasUndo&&!m.Fold&&!m.Positioned,"clicking grip alone does not fold or pin");
+            DragStep(w,"BeginDrag",true,pointer,start,area);
+            for(int i=0;i<40;i++)DragStep(w,"Follow",new PosPx(pointer.X+i,pointer.Y+i));
+            DragStep(w,"Follow",new PosPx(pointer.X+PX(820)-start.Width,pointer.Y+PX(119)-start.Height));
+            Verify(Until(()=>Math.Abs(w.Width-820)<1&&Math.Abs(w.Height-119)<1,1000)&&Busy&&pump==null&&
+                !HasUndo&&!dirty&&!m.Positioned&&m.CustomHeight==0,"live preview coalesces changes without sampling or saving");
+            Verify(Children<ScrollViewer>(w).Single().ScrollableHeight>0&&hit(.25),"smaller monitor scrolls and still exposes the grip");
+            // Capture loss must flush an outstanding (not yet rendered) update.
+            DragStep(w,"Follow",new PosPx(pointer.X+PX(832)-start.Width,pointer.Y+PX(124)-start.Height));
+            w.RaiseEvent(new MouseEventArgs(Mouse.PrimaryDevice,0){RoutedEvent=Mouse.LostMouseCaptureEvent});
+            Flush();var saved=Data.Monitor;
+            Verify(!Busy&&undo.Count==1&&dirty&&saved.Width==832&&saved.CustomHeight==124&&saved.Locked&&
+                saved.Positioned&&saved.X==start.X&&saved.Y==start.Y,"loss of capture commits once and pins the same top-left");
+            var restored=Read(new MemoryStream(Encode(Data))).Monitor;
+            Verify(restored.Width==832&&restored.CustomHeight==124&&restored.Mask==511&&restored.Drives=="CF","saved size and EC mask survive XML round-trip");
+            w.Apply(saved);Flush();
+            var next=new RectPx(start.X,start.Y,PX(saved.Width),PX(saved.Height));
+            DragStep(w,"BeginDrag",true,pointer,next,area);
+            DragStep(w,"Follow",new PosPx(pointer.X,pointer.Y+PX(510)-next.Height));
+            DragStep(w,"EndDrag",true);Flush();
+            var rows=Children<MonitorView>(w).Single().RowDefinitions.Cast<RowDefinition>().Where(r=>r.Height.Value>0).ToArray();
+            Verify(Data.Monitor.CustomHeight==510&&!Children<ScrollViewer>(w).Any()&&rows.Length==11&&rows.All(r=>r.ActualHeight>24)&&
+                !Busy&&undo.Count==2,"enlarging fills selected rows while keeping one undo per gesture");
+            w.Apply(Data.Monitor);Flush();
+            var reset=w.Menu().Items.OfType<MenuItem>().Single(i=>(string)i.Header=="恢复自动尺寸");
+            reset.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent,reset));
+            Verify(Data.Monitor.CustomHeight==0&&Data.Monitor.Width==MonitorOptions.DefaultWidth&&Data.Monitor.Positioned&&
+                Data.Monitor.Locked&&Data.Monitor.X==start.X&&Data.Monitor.Y==start.Y&&undo.Count==3,"context menu reset keeps locked anchor");
+            Undo();Verify(Data.Monitor.CustomHeight==510&&Data.Monitor.Width==832,"undo restores custom dimensions");
+            Undo();Undo();Verify(!HasUndo&&Data.Monitor.CustomHeight==0&&!Data.Monitor.Positioned,"undo returns to automatic placement and height");
+            Verify(!w.IsActive&&w.Left<-12000&&w.Top<-12000&&pump==null&&!Directory.Exists(Home),"resize test was isolated");
+        }finally{w.Close();undo.Clear();Testing=dirty=Busy=false;}
     }
     static void LiveTest(bool measure){
         Data=new Layout{Managed=false};SetRendering(Data.Lightweight);var opt=Data.Monitor;
@@ -154,7 +241,7 @@ internal static partial class Desk {
         Home=Path.Combine(Path.GetTempPath(),"Vesperfold.MeterCheck."+Guid.NewGuid().ToString("N"));
         Dirs=new[]{Path.Combine(Home,"Desk"),Path.Combine(Home,"Common")};
         using(var g=System.Drawing.Graphics.FromHwnd(IntPtr.Zero))Scale=g.DpiX/96d;
-        try{LiveTest(measure);Icons();Console.WriteLine("COMPLETE "+tested);}
+        try{ResizeCheck();LiveTest(measure);Icons();Console.WriteLine("COMPLETE "+tested);}
         finally{
             Closing=true;if(meter!=null)meter.Close();
             if(pump!=null)pump.Dispose();Activity.Shutdown();app.Shutdown();

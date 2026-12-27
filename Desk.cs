@@ -116,6 +116,7 @@ internal static partial class Desk {
     public static IEnumerable<string> All(){return Data.Regular.SelectMany(b=>b.Items).Concat(Data.Loose);}
     public static IEnumerable<string> Searchable(){return All().Concat(Data.Boxes.Where(b=>!b.Regular).SelectMany(b=>b.Paths)).Distinct(Compare);}
     public static void Reconcile(){
+        DesktopStrip.Remember(Data);
         var desk=Desktop();
         var known=new HashSet<string>(Compare);
         foreach(var items in Data.Regular.Select(b=>b.Items).Concat(new[]{Data.Loose}))
@@ -131,6 +132,7 @@ internal static partial class Desk {
         Data.DblScope=ValidScope(Data.DblScope);
         Data.DesktopSize=Math.Max(0,Math.Min(2,Data.DesktopSize));
         Data.DesktopSort=Math.Max(0,Math.Min(Catalog.SortNames.Length-1,Data.DesktopSort));
+        DesktopStrip.Sync(Data);
         for(int i=0;i<Data.Boxes.Count;i++)Data.Boxes[i].Normalize(i);
     }
     static Layout Read(Stream stream){
@@ -247,6 +249,8 @@ internal static partial class Desk {
         if(Data.Managed)NativeLayer.CoverIcons();else NativeLayer.RestoreIcons();
     }
     static void Order(){
+        if(!Testing)NativeLayer.ObserveDesktop(LiveSourcesAllowed&&
+            (windows.Any(f=>f.IsVisible)||meter!=null&&meter.IsVisible));
         NativeLayer.Arrange(LayerHandles());
         if(Data.Managed)
             NativeLayer.LowerIcons(windows.Where(f=>f.Model==null&&f.IsVisible).Select(f=>f.Hwnd));
@@ -306,21 +310,23 @@ internal static partial class Desk {
         }
         if(target!=null&&target.Recent)return;
         if(remember)Snapshot();
+        DesktopStrip.Remember(Data);
+        bool insertLeft=target==null&&at>=0;
         var to=target==null?Data.Loose:target.Items;
         string incoming=dropped&&target!=null?selected.FirstOrDefault(p=>!to.Contains(p,Compare)):null;
         if(at>=0)at-=to.Take(at).Count(p=>selected.Contains(p,Compare));
         foreach(var group in Data.Regular.Select(b=>b.Items).Concat(new[]{Data.Loose}))group.RemoveAll(p=>selected.Contains(p,Compare));
         if(at<0||at>to.Count)at=to.Count;
         to.InsertRange(at,selected);
-        int beforeSpots=Data.Spots.Count;
-        UpdateSpots(selected,target==null?desktopPoint:null);
+        int beforeSpots=Data.Spots.Count,beforeGaps=Data.LeftGaps.Count;
+        UpdateSpots(selected,target==null?desktopPoint:null,insertLeft);
         if(dropped&&target!=null&&!String.IsNullOrEmpty(target.Filter)&&selected.Any(p=>Catalog.Classify(p)!=target.Filter))
             target.Filter="";
         var receiving=incoming==null?null:windows.FirstOrDefault(w=>w.Model==target);
         if(receiving!=null)receiving.PrepareIncoming(selected,incoming);
         Refresh();
         if(receiving!=null)receiving.RevealIncoming(incoming);
-        if(beforeSpots!=Data.Spots.Count)Hub.Reload();
+        if(beforeSpots!=Data.Spots.Count||beforeGaps!=Data.LeftGaps.Count)Hub.Reload();
     }
     public static void Remove(Box box){
         if(box==null||!Data.Boxes.Contains(box))return;
@@ -380,6 +386,7 @@ internal static partial class Desk {
         if(!clean)returnToSystem=false;
         SyncDoubleClick();hideAttempts=0;Hub.DesktopChanged();
         if(!Hidden){ShowFrames();return;}
+        if(!Testing)NativeLayer.ObserveDesktop(false);
         ApplyMeter();Activity.Tick();
         if(!Testing){
             if(clean)NativeLayer.CoverIcons();
@@ -589,6 +596,7 @@ internal static partial class Desk {
                 Warn("Vesperfold 已停止并尝试恢复系统桌面图标。"+err.Message);
             }finally{
                 Closing=true;
+                NativeLayer.ObserveDesktop(false);NativeLayer.Recheck=null;
                 if(!Testing)NativeLayer.RestoreIcons();
                 if(maintenance!=null)maintenance.Stop();
                 StopVisuals();Activity.Shutdown();

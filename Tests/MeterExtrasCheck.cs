@@ -55,7 +55,8 @@ internal static partial class Desk
 
 internal static class MeterExtrasCheck
 {
-    const int IO = 16, Space = 32, CpuHeat = 64, GpuHeat = 128;
+    const int IO = 16, Space = 32, CpuHeat = 64, GpuHeat = 128, EcHeat = 256;
+    const int Temperatures = CpuHeat | GpuHeat | EcHeat, AllMetrics = 511;
     const double MiB = 1048576d, GiB = 1073741824d;
     static int passed;
     static void Check(bool valid, string name)
@@ -144,8 +145,22 @@ internal static class MeterExtrasCheck
             Check(!restored.Enabled && restored.Fold && restored.Mask == 255 && restored.Drives == "CF",
                   "restore cannot unpause monitoring or discard selection");
         }
+        foreach (int bits in new[] { EcHeat, Temperatures, AllMetrics })
+        {
+            m.Mask = bits;
+            m.Normalize();
+            using (var buffer = new MemoryStream())
+            {
+                xml.Serialize(buffer, data);
+                buffer.Position = 0;
+                var read = ((Layout)xml.Deserialize(buffer)).Monitor;
+                read.Normalize();
+                Check(read.Enabled && read.Mask == bits && read.Copy().Mask == bits && read.Drives == "CF",
+                      "EC bit survives serialization and independent settings copies " + bits);
+            }
+        }
         m.Drives = null;
-        m.Mask = 256;
+        m.Mask = 512;
         m.Normalize();
         Check(m.Drives == "" && m.Mask == 3, "invalid mask and missing volumes are safe");
         m.Drives = @"f:/，C:\ c:, f;0!中";
@@ -154,9 +169,10 @@ internal static class MeterExtrasCheck
         Check(MeterDisks.Normalize(@"\\server\share;C:\folder;\LogicalDisk(*)") == "",
               "paths and PDH expressions are not volume selections");
 
-        for (int mask = 1; mask <= 255; mask++)
+        for (int mask = 1; mask <= AllMetrics; mask++)
         {
-            m.Mask = mask | 0x100;
+            m.Mask = mask | 0x200;
+            Check(Desk.LiveMask(m, true, true) == mask, "reject unknown bit before normalization " + mask);
             m.Normalize();
             Check(m.Mask == mask && Desk.LiveMask(m, true, true) == mask, "effective mask " + mask);
             Check(Desk.LiveMask(m, false, true) == 0 && Desk.LiveMask(m, true, false) == 0,
@@ -179,14 +195,16 @@ internal static class MeterExtrasCheck
                   "unchanged single-volume layout");
             foreach (string drives in new[] { "", "C", "CF", "CFZ" })
             {
-                for (int mask = 0; mask <= 255; mask++)
+                for (int mask = 0; mask <= AllMetrics; mask++)
                 {
                     int rows = 0;
-                    for (int bit = 1; bit <= GpuHeat; bit <<= 1)
+                    for (int bit = 1; bit <= EcHeat; bit <<= 1)
                         if ((mask & bit) != 0)
                             rows += (bit == IO || bit == Space) ? Math.Max(1, drives.Length) : 1;
                     double height = MonitorView.BodyHeight(mask, compact, drives);
                     Check(height == rows * row, "row count " + mask + "/" + drives + "/" + compact);
+                    Check(MonitorView.BodyHeight(mask | 512, compact, drives) == height,
+                          "unknown bit cannot add a phantom row " + mask);
                     if (drives == "") Check(height == MonitorView.BodyHeight(mask, compact),
                                             "backward-compatible sizing " + mask);
                     if (mask != 0)
@@ -202,7 +220,7 @@ internal static class MeterExtrasCheck
     static MachineSample Example()
     {
         var s = new MachineSample {
-            Cpu = 17, Gpu = 51, CpuTemperature = 53, GpuTemperature = 67,
+            Cpu = 17, Gpu = 51, CpuTemperature = 53, GpuTemperature = 67, EcTemperature = 42.5,
             Drive = "Q:", DiskFree = 95 * GiB, DiskTotal = 110 * GiB,
             ReadRate = 77 * MiB, WriteRate = 88 * MiB
         };
@@ -280,7 +298,7 @@ internal static class MeterExtrasCheck
     {
         var view = new MonitorView();
         var cold = new MachineSample();
-        Check(Double.IsNaN(cold.CpuTemperature) && Double.IsNaN(cold.GpuTemperature),
+        Check(Double.IsNaN(cold.CpuTemperature) && Double.IsNaN(cold.GpuTemperature) && Double.IsNaN(cold.EcTemperature),
               "unavailable temperatures start missing");
         foreach (bool compact in new[] { true, false })
         {
@@ -311,10 +329,31 @@ internal static class MeterExtrasCheck
             Lacks(s, "F:", "39GB", "/s");
             s = Draw(view, history, CpuHeat, compact, "CF");
             Has(s, "CPU", "53°C");
-            Lacks(s, "GPU", "67°C", "%", "C:", "F:");
+            Lacks(s, "GPU", "67°C", "%", "C:", "F:", "EC热区", "42.5°C");
             s = Draw(view, history, GpuHeat, compact, "CF");
             Has(s, "GPU", "67°C");
-            Lacks(s, "CPU", "53°C", "%", "C:", "F:");
+            Lacks(s, "CPU", "53°C", "%", "C:", "F:", "EC热区", "42.5°C");
+            s = Draw(view, history, EcHeat, compact, "CF");
+            SameRow(view, "EC热区", "42.5°C");
+            Lacks(s, "CPU", "GPU", "53°C", "67°C", "%", "C:", "F:");
+            s = Draw(view, history, Temperatures, compact, "");
+            SameRow(view, "CPU温度", "53°C");
+            SameRow(view, "GPU温度", "67°C");
+            SameRow(view, "EC热区", "42.5°C");
+            CheckValueWidths(view);
+            var onlyEC = new MachineSample { EcTemperature = 83.7 };
+            s = Draw(view, new[] { point, onlyEC }, Temperatures, compact, "");
+            SameRow(view, "CPU温度", "—");
+            SameRow(view, "GPU温度", "—");
+            SameRow(view, "EC热区", "83.7°C");
+            Check(s.Count(c => c == '°') == 1, "EC cannot substitute for a missing CPU or GPU sensor");
+            Lacks(s, "53°C", "67°C", "42.5°C");
+            s = Draw(view, new[] { onlyEC }, CpuHeat, compact, "");
+            SameRow(view, "CPU温度", "—");
+            Lacks(s, "EC", "°C");
+            s = Draw(view, history, 255, compact, "CF");
+            Has(s, "53°C", "67°C");
+            Lacks(s, "EC热区", "42.5°C");
             s = Draw(view, history, 1 | 4 | CpuHeat | GpuHeat, compact, "");
             Has(s, "17%", "51%", "53°C", "67°C");
             var parsed = new MeterHeat.Readings(CpuHeat | GpuHeat);
@@ -331,16 +370,18 @@ internal static class MeterExtrasCheck
             gone.Volumes.Remove("F:");
             gone.CpuTemperature = Double.NaN;
             gone.GpuTemperature = Double.PositiveInfinity;
+            gone.EcTemperature = Double.NaN;
             history.Add(gone);
-            s = Draw(view, history, IO | Space | CpuHeat | GpuHeat, compact, "CF");
+            s = Draw(view, history, IO | Space | Temperatures, compact, "CF");
             Has(s, "C:", "F:", "11MB/s", "12MB/s", "6GB", "—");
-            Lacks(s, "23MB/s", "24MB/s", "39GB", "95GB", "77MB/s", "53°C", "67°C", "0°C");
+            Lacks(s, "23MB/s", "24MB/s", "39GB", "95GB", "77MB/s", "53°C", "67°C", "42.5°C", "0°C");
             SameRow(view, "F:", "—");
             SameRow(view, "CPU", "—");
             SameRow(view, "GPU", "—");
-            s = Draw(view, null, CpuHeat | GpuHeat, compact, "CF");
-            Has(s, "CPU", "GPU", "—");
-            Lacks(s, "%", "0°C", "53°C", "67°C");
+            SameRow(view, "EC热区", "—");
+            s = Draw(view, null, Temperatures, compact, "CF");
+            Has(s, "CPU", "GPU", "EC热区", "—");
+            Lacks(s, "%", "°C");
             s = Draw(view, null, IO | Space, compact, "CF");
             Has(s, "C:", "F:", "—");
             Lacks(s, "Q:", "6GB", "39GB", "11MB/s", "23MB/s");
@@ -353,6 +394,11 @@ internal static class MeterExtrasCheck
 
     static void TemperatureRange()
     {
+        Check(Math.Abs(Telemetry.EcCelsius(3602) - 87.05) < 1e-9, "ECTZ raw tenths of a kelvin convert to Celsius");
+        Check(Math.Abs(Telemetry.EcCelsius(2732) - 0.05) < 1e-9 &&
+              Math.Abs(Telemetry.EcCelsius(4031) - 129.95) < 1e-9, "valid EC temperature interval");
+        foreach (double raw in new[] { 0, 87, 2731, 3602.5, 4032, Double.NaN, Double.PositiveInfinity, Double.NegativeInfinity })
+            Check(Double.IsNaN(Telemetry.EcCelsius(raw)), "invalid or already-scaled ECTZ input " + raw);
         var view = new MonitorView();
         var invalid = new MachineSample { CpuTemperature = 0, GpuTemperature = 140 };
         foreach (bool compact in new[] { true, false })
@@ -361,6 +407,15 @@ internal static class MeterExtrasCheck
             Has(s, "—");
             Lacks(s, "°C");
             Check(s.Count(c => c == '—') == 2, "both invalid temperatures show a placeholder");
+            foreach (double bad in new[] { 0, -1, 131, Double.NaN, Double.NegativeInfinity, Double.PositiveInfinity })
+            {
+                var sample = Example();
+                sample.EcTemperature = bad;
+                s = Draw(view, new[] { Example(), sample }, Temperatures, compact, "");
+                SameRow(view, "EC热区", "—");
+                Has(s, "53°C", "67°C");
+                Check(s.Count(c => c == '°') == 2, "invalid EC value does not reuse a CPU/GPU reading");
+            }
         }
     }
 
@@ -382,15 +437,18 @@ internal static class MeterExtrasCheck
             Desk.MeterSamples.Add(Example());
             string s = render();
             Has(s, "C:", "F:", "11MB/s", "23MB/s", "6GB", "39GB", "53°C", "67°C");
-            Lacks(s, "Q:", "95GB");
+            Lacks(s, "Q:", "95GB", "EC热区", "42.5°C");
+            options.Mask |= EcHeat;
+            s = render();
+            Has(s, "EC热区", "42.5°C", "53°C", "67°C");
             options.Fold = true;
             s = render();
-            Lacks(s, "11MB/s", "23MB/s", "53°C", "67°C");
+            Lacks(s, "11MB/s", "23MB/s", "53°C", "67°C", "42.5°C", "EC热区");
             options.Fold = false;
             options.Drives = "F";
             options.Compact = false;
             s = render();
-            Has(s, "F:", "23MB/s", "39GB", "53°C", "67°C");
+            Has(s, "F:", "23MB/s", "39GB", "53°C", "67°C", "42.5°C");
             Lacks(s, "C:", "11MB/s", "6GB", "Q:", "95GB");
         }
         finally { Desk.MeterSamples.Clear(); meter.Close(); }
@@ -402,17 +460,32 @@ internal static class MeterExtrasCheck
         // A temperature-only mask must reach a cancellation gate of its own.
         using (var feed = new Telemetry())
         {
-            foreach (int mask in new[] { IO, Space, CpuHeat, GpuHeat, CpuHeat | GpuHeat, 255 })
+            const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
+            var ec = typeof(Telemetry).GetField("ec", flags);
+            Check(ec.GetValue(feed) == null, "a new feed does not allocate an EC reader");
+            foreach (int mask in new[] { IO, Space, CpuHeat, GpuHeat, CpuHeat | GpuHeat, 255, EcHeat, Temperatures, AllMetrics })
             {
                 int calls = 0;
                 var s = feed.Read(mask, () => { calls++; return true; }, "CF");
-                Check(calls > 0 && s.Volumes.Count == 0 && Double.IsNaN(s.DiskFree) &&
-                      Double.IsNaN(s.CpuTemperature) && Double.IsNaN(s.GpuTemperature),
+                Check(calls > 0 && ec.GetValue(feed) == null && s.Volumes.Count == 0 && Double.IsNaN(s.DiskFree) &&
+                      Double.IsNaN(s.CpuTemperature) && Double.IsNaN(s.GpuTemperature) && Double.IsNaN(s.EcTemperature),
                       "cancel before selected channels " + mask);
             }
+            // A dormant counter owns no PDH handles. Hand it to the feed without
+            // collecting anything and verify that deselecting EC releases it.
+            var kind = typeof(Telemetry).GetNestedType("Source", BindingFlags.NonPublic);
+            var unused = Activator.CreateInstance(ec.FieldType, new object[] { Enum.Parse(kind, "EcZone"), null });
+            ec.SetValue(feed, unused);
+            var legacy = feed.Read(255, () => true, "CF");
+            Check(ec.GetValue(feed) == null && Double.IsNaN(legacy.EcTemperature),
+                  "returning to all eight old metrics releases EC before any other channel can sample");
+            ec.SetValue(feed, Activator.CreateInstance(ec.FieldType, new object[] { Enum.Parse(kind, "EcZone"), null }));
             var off = feed.Read(0, null, "CF");
-            Check(off.Volumes.Count == 0 && Double.IsNaN(off.CpuTemperature) &&
-                  Double.IsNaN(off.GpuTemperature), "disabled telemetry stays cold");
+            Check(ec.GetValue(feed) == null && off.Volumes.Count == 0 && Double.IsNaN(off.CpuTemperature) &&
+                  Double.IsNaN(off.GpuTemperature) && Double.IsNaN(off.EcTemperature), "disabled telemetry stays cold");
+            feed.Dispose();
+            Check(Double.IsNaN(feed.Read(EcHeat).EcTemperature) && ec.GetValue(feed) == null,
+                  "disposed feed cannot instantiate the EC reader");
         }
     }
 
@@ -446,6 +519,17 @@ internal static class MeterExtrasCheck
                     pump.Configure(CpuHeat, 2, "CF");
                     Check((int)generation.GetValue(pump) == thermal,
                           "volume choice cannot restart temperature-only feed");
+                    last.SetValue(pump, old);
+                    pump.Configure(EcHeat, 2, "CF");
+                    int ec = (int)generation.GetValue(pump);
+                    Check(ec != thermal && last.GetValue(pump) == null, "switch to EC discards stale CPU sample");
+                    last.SetValue(pump, old);
+                    pump.Configure(EcHeat, 2, "");
+                    Check((int)generation.GetValue(pump) == ec && last.GetValue(pump) == old,
+                          "EC on its own does not depend on volume selection");
+                    pump.Configure(CpuHeat, 2, "");
+                    Check((int)generation.GetValue(pump) != ec && last.GetValue(pump) == null,
+                          "switching off EC discards pending EC sample");
                 }
                 finally { pump.Configure(0, 2); }
             }

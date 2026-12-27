@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
+using System.Windows.Threading;
 
 // Called on the WPF UI thread. No desktop reparenting, shell injection or wallpaper hooks.
 internal static class NativeLayer
@@ -28,6 +29,54 @@ internal static class NativeLayer
     internal static bool DropActive;
     internal static Action Recheck;
     static bool changingOrder,recheckQueued;
+    // Show Desktop can move the shell around us without sending our windows
+    // WM_WINDOWPOSCHANGED. Watch only foreground transitions, on the UI thread.
+    // No process injection, window titles, key events or background polling.
+    const uint EVENT_SYSTEM_FOREGROUND=3;
+    delegate void WinEventCallback(IntPtr hook,uint type,IntPtr hwnd,int obj,int child,uint thread,uint time);
+    [DllImport("user32")] static extern IntPtr SetWinEventHook(uint from,uint to,IntPtr module,
+        WinEventCallback callback,uint process,uint thread,uint flags);
+    [DllImport("user32")] static extern bool UnhookWinEvent(IntPtr hook);
+    static readonly WinEventCallback foregroundChanged=ForegroundChanged;
+    static IntPtr foregroundHook;
+    static bool wasDesktop,observing,settling;
+    static DispatcherTimer settle;
+    internal static void ObserveDesktop(bool enabled){
+        if(enabled==observing)return;
+        observing=enabled;
+        if(enabled){
+            IntPtr current=GetForegroundWindow();
+            wasDesktop=current!=None&&(current==GetShellWindow()||current==lastHost);
+            foregroundHook=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,
+                None,foregroundChanged,0,0,0); // WINEVENT_OUTOFCONTEXT
+            nextOrder=0;
+            return;
+        }
+        if(settle!=null)settle.Stop();
+        if(foregroundHook!=None){UnhookWinEvent(foregroundHook);foregroundHook=None;}
+    }
+    static void ForegroundChanged(IntPtr hook,uint type,IntPtr hwnd,int obj,int child,uint thread,uint time){
+        if(!observing||hook!=foregroundHook||type!=EVENT_SYSTEM_FOREGROUND)return;
+        bool desktop=hwnd!=None&&(hwnd==lastHost||hwnd==lastShell||hwnd==GetShellWindow());
+        RequestRecheck();
+        if(desktop||wasDesktop)CheckAfterTransition();
+        wasDesktop=desktop;
+    }
+    // The shell's animation can finish after its foreground event. One
+    // coalesced pass verifies the final order, with no repeating retry loop.
+    static void CheckAfterTransition(){
+        if(!observing||settling||Recheck==null)return;
+        if(settle==null){
+            settle=new DispatcherTimer(DispatcherPriority.Input){Interval=TimeSpan.FromMilliseconds(190)};
+            settle.Tick+=delegate{
+                settle.Stop();
+                if(!observing||DropActive||Recheck==null)return;
+                settling=true;
+                try{Recheck();}finally{settling=false;}
+            };
+        }
+        settle.Stop();settle.Start();
+    }
     const int WM_WINDOWPOSCHANGING=0x46, WM_WINDOWPOSCHANGED=0x47, WM_ACTIVATE=6;
     const int SWP_NOZORDER=4;
     // WINDOWPOS is two HWNDs, four integers, then a UINT of flags. Intercept
@@ -63,6 +112,7 @@ internal static class NativeLayer
         return None;
     }
     static bool PlaceInBand(IntPtr h,IntPtr after){
+        if(after!=None&&(after==h||ProcessOf(after)==0||(GetWindowLongW(after,GWL_EXSTYLE)&WS_EX_TOPMOST)!=0))return false;
         bool before=changingOrder;
         changingOrder=true;
         try{return SetWindowPos(h,after,0,0,0,0,SWP_KEEP);}
@@ -141,7 +191,7 @@ internal static class NativeLayer
         if (lastShell == shell && lastHost != None && IsWindowVisible(lastHost) && ProcessOf(lastHost) == explorer)
         {
             IntPtr child = FindWindowEx(lastHost, None, "SHELLDLL_DefView", null);
-            if (child != None && ProcessOf(child) == explorer) { view = child; return lastHost; }
+            if (child != None && IsWindowVisible(child) && ProcessOf(child) == explorer) { view = child; return lastHost; }
         }
         lastHost = lastShell = None;
         foreach (string cls in Carriers)
@@ -149,9 +199,9 @@ internal static class NativeLayer
             IntPtr top = None;
             while ((top = FindWindowEx(None, top, cls, null)) != None)
             {
-                if (ProcessOf(top) != explorer) continue;
+                if (!IsWindowVisible(top) || ProcessOf(top) != explorer) continue;
                 IntPtr child = FindWindowEx(top, None, "SHELLDLL_DefView", null);
-                if (child == None || ProcessOf(child) != explorer) continue;
+                if (child == None || !IsWindowVisible(child) || ProcessOf(child) != explorer) continue;
                 view = child;
                 lastShell = shell;
                 lastHost = top;
@@ -181,6 +231,20 @@ internal static class NativeLayer
         return false;
     }
 
+    // HWND_TOP | SWP_NOACTIVATE may report success but leave the layer
+    // *behind* a foreground Progman. The actual predecessor, even a hidden
+    // ordinary HWND, supplies an exact insertion point without activation.
+    internal static IntPtr InsertionAfter(IntPtr first,IntPtr visiblePrevious)
+    {
+        IntPtr prev=first!=None?GetWindow(first,GW_HWNDPREV):None;
+        if(prev!=None&&prev!=first&&!IsWindowVisible(prev)&&ProcessOf(prev)!=0&&
+           (GetWindowLongW(prev,GWL_EXSTYLE)&WS_EX_TOPMOST)==0&&GetWindow(first,GW_HWNDPREV)==prev)
+            return prev;
+        if(visiblePrevious!=None&&visiblePrevious!=first&&
+            (GetWindowLongW(visiblePrevious,GWL_EXSTYLE)&WS_EX_TOPMOST)==0)return visiblePrevious;
+        return None;
+    }
+
     public static void Arrange(IEnumerable<IntPtr> frames)
     {
         if (DropActive) { nextOrder=0; return; }
@@ -193,6 +257,7 @@ internal static class NativeLayer
         if (desktop == None || !IsWindowVisible(desktop))
         {
             nextOrder = Stopwatch.GetTimestamp() + Stopwatch.Frequency;
+            CheckAfterTransition();
             return;
         }
         if (InPlace(desktop, requested)) return;
@@ -214,19 +279,17 @@ internal static class NativeLayer
                 if (requested.Contains(h) && ProcessOf(h) == Pid) boxes.Add(h);
             }
             return true;
-        }, None) || boxes.Count == 0) return;
+        }, None) || boxes.Count == 0) { CheckAfterTransition(); return; }
 
         int anchor = order.IndexOf(desktop);
-        if (anchor < 0) return;
+        if (anchor < 0) { CheckAfterTransition(); return; }
         int first = anchor;
         while (first > 0 && boxes.Contains(order[first - 1])) first--;
         if (anchor - first == boxes.Count) return;
 
         // Keep overlapping boxes in their existing relative order. Never insert after
         // a topmost window, which would promote our frames into the topmost band.
-        IntPtr previous = first == 0 ? None : order[first - 1];
-        if (previous != None && (GetWindowLongW(previous, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0)
-            previous = None;
+        IntPtr previous = InsertionAfter(order[first],first == 0 ? None : order[first - 1]);
         // A newly shown frame often sits at the front while all existing
         // frames are still correctly positioned. Leave that entire block alone.
         int settled = first;
@@ -242,6 +305,7 @@ internal static class NativeLayer
             if (PlaceInBand(box,previous)) previous = box;
             else nextOrder = 0;
         }
+        if(!InPlace(desktop,requested))CheckAfterTransition();
     }
 
     static bool OurLayer(IntPtr h)
@@ -344,7 +408,7 @@ internal static class NativeLayer
 
     // Reject unrelated windows before resolving the desktop. A visible native
     // list still requires a separate accessibility check for the actual icon.
-    internal static bool DesktopPoint(IntPtr hit, int x, int y, out bool nativeList)
+    internal static bool DesktopPoint(IntPtr hit, int x, int y, out bool nativeList,bool gesture=false)
     {
         nativeList=false;
         if (hit==None || !IsWindowVisible(hit)) return false;
@@ -370,7 +434,10 @@ internal static class NativeLayer
         var area=System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point(x,y)).Bounds;
         if (!area.Contains(x,y)) return false;
         uint owner=ProcessOf(hit);
-        if (owner!=explorer && !WallpaperOwner(owner)) return false;
+        // For a double click the desktop location takes priority over the
+        // renderer. Keep the shell-root, full-monitor and parent checks
+        // below. A standalone editor, game or other app still fails them.
+        if (owner==0 || (!gesture && owner!=explorer && !WallpaperOwner(owner))) return false;
         for (int i=0; i<12 && hit!=None; i++)
         {
             if (hit==host || hit==shell) return true;

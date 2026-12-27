@@ -288,7 +288,8 @@ internal sealed partial class Frame {
         try{
             bool after;
             var slot=HitSlot(e.GetPosition(this),out after);
-            Point? floating=Placed?(Point?)PointToScreen(e.GetPosition(this)):null;
+            bool desktop=Placed||Loose&&slot==null&&DesktopStrip.Gaps(Desk.Data)>0;
+            Point? floating=desktop?(Point?)PointToScreen(e.GetPosition(this)):null;
             e.Effects=Desk.AcceptDrop(e.Data,e.AllowedEffects,Model,slot==null?null:(string)slot.Tag,after,floating);
             if(e.Effects!=DragDropEffects.None){selected.Clear();PaintSelection();}
         }finally{if(!Loose)HoverDrop(false);DropFeedback(false);MarkInsertion(null,false);}

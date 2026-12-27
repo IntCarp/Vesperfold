@@ -235,7 +235,7 @@ internal static class SelfTest {
                     Cpu=18+wave*8+pulse*7,Memory=44+wave*1.1,MemoryUsed=(14.08+wave*.35)*1073741824d,MemoryTotal=32*1073741824d,
                     Gpu=26+pulse*8+wave*10,Down=(4+wave*2+pulse)*1048576,Up=(320+pulse*150)*1024,
                     ReadRate=(16+8*pulse)*1048576,WriteRate=(7+5*wave)*1048576,DiskFree=223*1073741824d,DiskTotal=512*1073741824d,Drive="C:",
-                    CpuTemperature=54+4*wave,GpuTemperature=47+3*pulse});
+                    CpuTemperature=54+4*wave,GpuTemperature=47+3*pulse,EcTemperature=61+5*wave});
                 var data=Desk.MeterSamples[i];
                 data.Volumes.Add("C:",new VolumeSample{DiskFree=data.DiskFree,DiskTotal=data.DiskTotal,
                     ReadRate=data.ReadRate*.65,WriteRate=data.WriteRate*.3});
@@ -256,7 +256,7 @@ internal static class SelfTest {
             m.Fold=false;m.Borderless=false;m.ClearPanel=false;m.Compact=true;
             Screen(MeterPanel.Preview(),"meter-settings");Screen(MeterPanel.Preview(424,470),"meter-small");
             bool savedTheme=Art.Day;
-            m.Mask=255;m.Drives="CF";m.Borderless=true;m.UseAccent=false;
+            m.Mask=MonitorOptions.AllMetrics;m.Drives="CF";m.Borderless=true;m.UseAccent=false;
             try{
                 foreach(bool day in new[]{true,false}){
                     Art.SetDay(day);

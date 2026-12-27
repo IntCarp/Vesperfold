@@ -120,7 +120,8 @@ internal sealed partial class Frame {
     }
 
     void LooseSort(ItemsControl menu){
-        if(Desk.Data.Spots.Count>0)Cmd(menu,"全部收回桌面左侧",Desk.GatherIcons,24);
+        if(Desk.Data.Spots.Count>0||Desk.Data.LeftGaps.Count>0)
+            Cmd(menu,Desk.Data.Spots.Count>0?"全部收回桌面左侧":"排紧左侧图标",Desk.GatherIcons,24);
         var sort=Cmd(menu,"左侧图标排序",null,25);
         for(int i=0;i<Catalog.SortNames.Length;i++){
             int n=i;

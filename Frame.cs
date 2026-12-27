@@ -38,7 +38,7 @@ internal sealed partial class Frame:Window {
     public static double LeftWidth(double height){
         var d=Desk.Data;
         double rows=Math.Max(1,Math.Floor((height-6)/Desk.Dip(CellHeight)));
-        double cols=Math.Max(1,Math.Ceiling(Math.Max(0,d.Loose.Count-d.Spots.Count)/rows));
+        double cols=Math.Max(1,Math.Ceiling(Math.Max(0,d.Loose.Count-d.Spots.Count+DesktopStrip.Gaps(d))/rows));
         return Math.Ceiling(Math.Min(4,cols)*Desk.Dip(CellWidth))+1;
     }
     double MinimumHeight {get{return 54+(ListMode?27:Picture+35)+(Model.Paths.Count>PageSize?24:0);}}
@@ -60,7 +60,23 @@ internal sealed partial class Frame:Window {
     readonly Border indexMark=new Border{IsHitTestVisible=false,Height=13,Width=2,HorizontalAlignment=HorizontalAlignment.Left,VerticalAlignment=VerticalAlignment.Top};
     readonly Grid root=new Grid(),header=new Grid();
     readonly ScrollViewer viewer=new ScrollViewer();
-    readonly WrapPanel tiles=new WrapPanel();
+    // Leave the four visible columns where they are when a fifth is
+    // needed. Additional rows scroll below them and never change a slot's
+    // coordinates. Keep children in their logical order for drag + Shift.
+    sealed class TilePanel:WrapPanel {
+        internal int VisibleRows,VisibleColumns;
+        protected override Size ArrangeOverride(Size finalSize){
+            int first=VisibleRows*VisibleColumns;
+            if(first==0||InternalChildren.Count<=first)return base.ArrangeOverride(finalSize);
+            for(int i=0;i<InternalChildren.Count;i++){
+                int col=i<first?i/VisibleRows:(i-first)%VisibleColumns;
+                int row=i<first?i%VisibleRows:VisibleRows+(i-first)/VisibleColumns;
+                InternalChildren[i].Arrange(new Rect(col*ItemWidth,row*ItemHeight,ItemWidth,ItemHeight));
+            }
+            return finalSize;
+        }
+    }
+    readonly TilePanel tiles=new TilePanel();
     readonly Canvas rail=new Canvas();
     readonly Thumb handle=new Thumb();
     readonly DispatcherTimer delay=new DispatcherTimer(),closing=new DispatcherTimer();
@@ -133,11 +149,17 @@ internal sealed partial class Frame:Window {
         pager=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Bottom,Margin=new Thickness(0,0,0,8)};
         root.Children.Add(pager);
         if(!Loose){
-            grip.Width=19;grip.Height=17;grip.HorizontalAlignment=HorizontalAlignment.Right;grip.VerticalAlignment=VerticalAlignment.Bottom;
-            grip.Margin=new Thickness(0,0,5,5);grip.Background=Brushes.Transparent;grip.Cursor=Cursors.SizeNWSE;
-            grip.Child=new System.Windows.Shapes.Path{Data=Geometry.Parse("M2,10 L10,2 M7,10 L10,7"),Stroke=Tone(168,true),StrokeThickness=1.2,VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Center};
+            grip.Width=24;grip.Height=24;grip.HorizontalAlignment=HorizontalAlignment.Right;grip.VerticalAlignment=VerticalAlignment.Bottom;
+            // A layered window needs at least one alpha step at the actual
+            // corner, including the cutout of a transparent or borderless frame.
+            grip.Background=Tone(5);grip.Cursor=Cursors.SizeNWSE;
+            grip.ToolTip="拖动右下角调整大小";
+            System.Windows.Automation.AutomationProperties.SetName(grip,"调整整理框大小");
+            grip.Child=new System.Windows.Shapes.Path{Data=Geometry.Parse("M1,12 L12,1 M6,12 L12,6 M11,12 L12,11"),
+                Stroke=Tone(168,true),StrokeThickness=1.35,StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,
+                VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Center};
             grip.MouseLeftButtonDown+=(s,e)=>{if(!Folded)Start(e,true);e.Handled=true;};
-            root.Children.Add(grip);grip.Opacity=0;
+            root.Children.Add(grip);grip.Opacity=.48;
         }
         PreviewMouseWheel+=(s,e)=>{
             var next=viewer.VerticalOffset-Math.Sign(e.Delta)*Row*(ListMode?2:1);
@@ -246,9 +268,9 @@ internal sealed partial class Frame:Window {
         chevron.Content=Art.Icon(Folded?12:13,LabelColor,15);chevron.ToolTip=Folded?"展开":transient?"固定展开":"收起";
         divider.Margin=new Thickness(14,Bar-1,14,0);
         divider.Visibility=Folded||Borderless?Visibility.Collapsed:Visibility.Visible;
-        grip.Visibility=(Folded||Locked)?Visibility.Collapsed:Visibility.Visible;
-        grip.BeginAnimation(OpacityProperty,null);grip.Opacity=IsMouseOver?.9:ClearPanel ? .44 : 0;
-        grip.Background=ClearPanel?Tone(5):Brushes.Transparent;
+        grip.Visibility=Folded?Visibility.Collapsed:Visibility.Visible;
+        grip.BeginAnimation(OpacityProperty,null);grip.Opacity=IsMouseOver?.95:.48;
+        grip.Background=Tone(5);
         Responsive();
     }
     void Responsive(){
@@ -275,7 +297,7 @@ internal sealed partial class Frame:Window {
         if(Loose){
             Left=area.Left+8;Top=area.Top+6;
             double rows=Math.Max(1,Math.Floor((area.Height-6)/Row));
-            int remaining=Desk.Data.Loose.Count-(Excluded==null?0:Excluded.Count);
+            int remaining=Desk.Data.Loose.Count-(Excluded==null?0:Excluded.Count)+DesktopStrip.Gaps(Desk.Data);
             Width=Math.Min(area.Width-8,Math.Ceiling(Math.Min(4,Math.Max(1,Math.Ceiling(remaining/rows)))*Column)+1);
             Height=Math.Min(area.Height-6,rows*Row);
             return;
@@ -288,15 +310,16 @@ internal sealed partial class Frame:Window {
     }
     void LayoutItems(){
         if(Loose){
-            int rows=(int)Math.Floor((Height+.001)/Row);
+            int rows=Math.Max(1,(int)Math.Floor((Height+.001)/Row));
             var numCols=Math.Max(1,(int)Math.Round(Width/Column));
-            int totalRows=Math.Max(rows,(int)Math.Ceiling(visible.Count/(double)numCols));
+            tiles.VisibleRows=rows;tiles.VisibleColumns=numCols;
+            int totalRows=Math.Max(rows,(int)Math.Ceiling(tiles.Children.Count/(double)numCols));
             tiles.Orientation=Orientation.Vertical;tiles.Height=totalRows*Row;tiles.Width=Width;
             tiles.ItemWidth=Column;tiles.ItemHeight=Row;tiles.HorizontalAlignment=HorizontalAlignment.Left;
             viewer.Margin=new Thickness(0);
         }else{
             int end=pager.Visibility==Visibility.Visible?35:11;
-            viewer.Margin=new Thickness(ListMode?13:10,Bar+4,13,end);rail.Margin=new Thickness(0,Bar+6,4,end+5);
+            viewer.Margin=new Thickness(ListMode?13:10,Bar+4,13,end);rail.Margin=new Thickness(0,Bar+6,4,Math.Max(25,end+5));
             tiles.Orientation=Orientation.Horizontal;
             var available=Math.Max(1,Width-viewer.Margin.Left-viewer.Margin.Right-1.5);
             int count=ListMode?1:Math.Max(1,(int)Math.Floor((available+2)/Column));
@@ -342,8 +365,12 @@ internal sealed partial class Frame:Window {
         if(Placed){BuildColumn();return;}
         Paging();
         var shown=Loose?visible:visible.Skip(page*PageSize).Take(PageSize);
+        int gap=0,gaps=Loose?DesktopStrip.Gaps(Desk.Data):0;
         string last=null;
         foreach(var p in shown){
+            while(gap<gaps&&Desk.Data.LeftGaps[gap]==tiles.Children.Count){
+                tiles.Children.Add(new Border{IsHitTestVisible=false});gap++;
+            }
             if(!Loose&&Model.Dates){
                 string when=Catalog.Period(Catalog.Time(Model,p));
                 if(when!=last){
@@ -453,17 +480,23 @@ internal sealed partial class Frame:Window {
     void AbortTracking(){
         if(rescue!=null)rescue.Stop();
         tracking=Desk.Busy=false;CancelGesture();
+        ReleaseSizingCursor();
         if(IsMouseCaptured)ReleaseMouseCapture();
-        if(moved)SaveBounds();
+        if(moved)SaveBounds();else resizing=false;
+    }
+    void ReleaseSizingCursor(){
+        if(!resizing)return;
+        ClearValue(ForceCursorProperty);ClearValue(CursorProperty);
     }
     void Start(MouseButtonEventArgs e,bool resize){
-        if(Locked&&resize)return;
+        if(resize&&(Loose||Folded||dropPreview))return;
         var pt=System.Windows.Forms.Cursor.Position;
         initial=new Point(pt.X,pt.Y);left0=Left;top0=Top;width0=Width;height0=Height;
         moved=false;resizing=resize;
         desiredWidth=width0;desiredHeight=height0;
         tracking=Desk.Busy=CaptureMouse();
         if(tracking){
+            if(resize){ClearReveal();Cursor=Cursors.SizeNWSE;ForceCursor=true;}
             if(rescue==null){
                 rescue=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(310)};
                 rescue.Tick+=delegate{
@@ -472,7 +505,7 @@ internal sealed partial class Frame:Window {
                 };
             }
             rescue.Start();
-        }
+        }else resizing=false;
     }
     void Attract(ref double x,ref double y){
         if(!Desk.Data.Snap||(Keyboard.Modifiers&ModifierKeys.Alt)!=0)return;
@@ -488,10 +521,10 @@ internal sealed partial class Frame:Window {
     }
     void ApplySize(){
         if(resizeTimer!=null)resizeTimer.Stop();
-        if(!resizing||!moved||Locked)return;
+        if(!resizing||!moved)return;
         if(Math.Abs(Width-desiredWidth)<.001&&Math.Abs(Height-desiredHeight)<.001)return;
         Width=desiredWidth;Height=desiredHeight;
-        Responsive();LayoutItems();ScheduleImages();
+        Responsive();LayoutItems();LayoutHover();ScheduleImages();
     }
     void RequestSize(double width,double height){
         desiredWidth=width;desiredHeight=height;
@@ -506,16 +539,18 @@ internal sealed partial class Frame:Window {
     }
     void Track(object s,MouseEventArgs e){
         if(!tracking||e.LeftButton!=MouseButtonState.Pressed)return;
-        var pt=System.Windows.Forms.Cursor.Position;
+        TrackPoint(System.Windows.Forms.Cursor.Position);
+    }
+    void TrackPoint(System.Drawing.Point pt){
         double dx=(pt.X-initial.X)/Desk.Scale,dy=(pt.Y-initial.Y)/Desk.Scale;
         if(Math.Abs(dx)+Math.Abs(dy)<3&&!moved)return;
-        if(!moved&&!Locked)Desk.Snapshot();
+        if(!moved&&(!Locked||resizing))Desk.Snapshot();
         if(!moved)CancelGesture();
-        moved=true;if(Locked)return;
+        moved=true;if(Locked&&!resizing)return;
         if(resizing){
-            var a=System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point(Desk.PX(Left),Desk.PX(Top))).WorkingArea;
-            RequestSize(Math.Max(146,Math.Min(Desk.Dip(a.Right)-Left,width0+dx)),
-                Math.Max(MinimumHeight,Math.Min(Desk.Dip(a.Bottom)-Top,height0+dy)));
+            var a=System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point(Desk.PX(left0),Desk.PX(top0))).WorkingArea;
+            RequestSize(Math.Min(Math.Max(1,Desk.Dip(a.Right)-left0),Math.Max(146,width0+dx)),
+                Math.Min(Math.Max(1,Desk.Dip(a.Bottom)-top0),Math.Max(MinimumHeight,height0+dy)));
         }else{
             var a=System.Windows.Forms.Screen.FromPoint(pt).WorkingArea;
             double x=left0+dx,y=top0+dy;
@@ -529,8 +564,10 @@ internal sealed partial class Frame:Window {
     }
     void Finish(object s,MouseButtonEventArgs e){
         if(!tracking)return;
+        if(resizing)TrackPoint(System.Windows.Forms.Cursor.Position);
         var at=e.GetPosition(this);
         if(rescue!=null)rescue.Stop();
+        ReleaseSizingCursor();
         tracking=Desk.Busy=false;ReleaseMouseCapture();
         if(moved){CancelGesture();SaveBounds();}
         else if(!resizing)EndGesture(at,e.Timestamp,Keyboard.Modifiers==ModifierKeys.None,true);
@@ -538,9 +575,14 @@ internal sealed partial class Frame:Window {
         e.Handled=true;
     }
     void SaveBounds(){
+        bool sized=resizing;
         if(resizing){ApplySize();resizing=false;}
-        if(Loose||Locked)return;
-        if(SaveHoverBounds()){Desk.ReflowDesktop();return;}
+        if(Loose||(Locked&&!sized))return;
+        if(SaveHoverBounds(sized)){Desk.ReflowDesktop();return;}
+        if(sized){
+            Model.W=Desk.PX(Width);Model.H=Desk.PX(Height);
+            Desk.Changed();Desk.ReflowDesktop();return;
+        }
         Model.X=Desk.PX(Left);Model.Y=Desk.PX(Top);Model.W=Desk.PX(Width);
         if(!Folded)Model.H=Desk.PX(Height);
         Fit();Model.X=Desk.PX(Left);Model.Y=Desk.PX(Top);Model.W=Desk.PX(Width);if(!Folded)Model.H=Desk.PX(Height);

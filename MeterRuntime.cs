@@ -11,25 +11,39 @@ using Forms=System.Windows.Forms;
 using Bounds=System.Drawing.Rectangle;
 
 public sealed class MonitorOptions {
+    internal const int AllMetrics=511;
+    internal const int MinWidth=230,DefaultWidth=261,MaxWidth=4096,MaxHeight=4096;
     [XmlAttribute] public bool Enabled,Compact=true,Borderless=true,ClearPanel,UseAccent;
     [XmlAttribute] public bool ClickThrough,Locked,Fold,Positioned;
-    [XmlAttribute] public int X,Y,Width=261,Mask=63,Period=2,Alpha=164;
+    [XmlAttribute] public int X,Y,Width=DefaultWidth,Mask=63,Period=2,Alpha=164;
+    [XmlAttribute,System.ComponentModel.DefaultValue(0)] public int CustomHeight=0;
     [XmlAttribute] public string Drives="";
     [XmlAttribute,System.ComponentModel.DefaultValue(48)] public int DiskSelection=48;
     public MonitorOptions Copy(){return (MonitorOptions)MemberwiseClone();}
     public void Normalize(){
-        Mask&=255;if(Mask==0)Mask=3;
+        Mask&=AllMetrics;if(Mask==0)Mask=3;
         DiskSelection&=48;
         if((Mask&48)!=0)DiskSelection=Mask&48;
         else if(DiskSelection==0)DiskSelection=48;
         Drives=MeterDisks.Normalize(Drives);
         if(Period!=1&&Period!=2&&Period!=5)Period=2;
-        Width=Math.Max(230,Math.Min(415,Width));
+        Width=Math.Max(MinWidth,Math.Min(MaxWidth,Width));
+        CustomHeight=CustomHeight<=0?0:Math.Max(MinHeight,Math.Min(MaxHeight,CustomHeight));
         Alpha=Math.Max(13,Math.Min(230,Alpha));
         if(X< -200000||Y< -200000||X>200000||Y>200000)Positioned=false;
     }
-    [XmlIgnore] public double ExpandedHeight {get{return (Compact?31:45)+MonitorView.BodyHeight(Mask,Compact,Drives);}}
+    internal int MinHeight {get{return Compact?55:87;}}
+    [XmlIgnore] public double NaturalHeight {get{return (Compact?31:45)+MonitorView.BodyHeight(Mask,Compact,Drives);}}
+    [XmlIgnore] public double ExpandedHeight {get{return CustomHeight>0?CustomHeight:NaturalHeight;}}
     [XmlIgnore] public double Height {get{return Fold?33:ExpandedHeight;}}
+    internal void ResetSize(){Width=DefaultWidth;CustomHeight=0;}
+    internal void FitRows(MonitorView view,double available){
+        // Never compress labels below their designed height. A larger card
+        // divides its extra room evenly between selected rows only.
+        view.Height=Math.Max(MonitorView.BodyHeight(Mask,Compact,Drives),available);
+        foreach(System.Windows.Controls.RowDefinition row in view.RowDefinitions)
+            if(row.Height.Value>0&&!row.Height.IsStar)row.Height=new GridLength(1,GridUnitType.Star);
+    }
     internal void Pin(Bounds position){
         Positioned=true;X=position.Left;Y=position.Top;
     }
@@ -150,6 +164,19 @@ internal static class MeterPlacement {
         width=Math.Min(area.Width,width);height=Math.Min(area.Height,height);
         return new Bounds(Math.Min(area.Right-width,Math.Max(area.Left,x)),Math.Min(area.Bottom-height,Math.Max(area.Top,y)),width,height);
     }
+    static int Edge(int requested,int room,int min,int max){
+        // Persist whole DIPs. Rounding back to physical pixels must never
+        // push the right/bottom edge past the monitor and move the origin.
+        int limit=Math.Min(max,(int)Math.Round(Desk.Dip(room)));
+        if(Desk.PX(limit)>room)limit--;
+        int wanted=Math.Max(min,(int)Math.Round(Desk.Dip(requested)));
+        return Math.Max(1,Math.Min(room,Desk.PX(Math.Max(min,Math.Min(limit,wanted)))));
+    }
+    internal static Bounds Resize(Bounds work,Bounds start,int dx,int dy,MonitorOptions m){
+        int width=Edge(start.Width+dx,work.Right-start.Left,MonitorOptions.MinWidth,MonitorOptions.MaxWidth);
+        int height=Edge(start.Height+dy,work.Bottom-start.Top,m.MinHeight,MonitorOptions.MaxHeight);
+        return new Bounds(start.Left,start.Top,width,height);
+    }
     public static Bounds Resolve(MonitorOptions m){
         var w=Desk.PX(m.Width);var h=Desk.PX(m.Height);
         if(m.Positioned){
@@ -257,6 +284,10 @@ internal static partial class Desk {
         Post(delegate{sleeping=args.Mode==PowerModes.Suspend;if(!sleeping)lockedSession=InitiallyLocked();RefreshUsage();});
     }
     static void RefreshUsage(){
+        if(!Testing){
+            if(!LiveSourcesAllowed)NativeLayer.ObserveDesktop(false);
+            else RepairLayers();
+        }
         SyncSampling();Activity.Tick();Soon();
         SyncDoubleClick();
     }
@@ -267,7 +298,7 @@ internal static partial class Desk {
         samples.Add(s);meter.RenderValues();MeterPanel.UpdateSample();
     }
     internal static int LiveMask(MonitorOptions opt,bool active,bool visible){
-        return active&&visible&&opt.Enabled&&!opt.Fold?opt.Mask&255:0;
+        return active&&visible&&opt.Enabled&&!opt.Fold?opt.Mask&MonitorOptions.AllMetrics:0;
     }
     static void SyncSampling(){
         if(Testing||Closing)return;
