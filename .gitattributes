@@ -1,0 +1,7 @@
+# Preserve verified source bytes, including the encoding used by Windows PowerShell.
+* -text
+*.cs diff=csharp
+*.png binary
+*.ico binary
+*.zip binary
+*.exe binary

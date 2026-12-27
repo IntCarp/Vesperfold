@@ -1,0 +1,27 @@
+# Track source, tests and curated illustrations only. Personal state and all
+# release, scratch, preview and historical folders stay local by default.
+/*
+!/.gitattributes
+!/.gitignore
+!/README.md
+!/开发说明.md
+!/使用说明.txt
+!/*.cs
+!/build.ps1
+!/package.ps1
+!/verify-frames.ps1
+!/Vesperfold.ico
+!/Vesperfold.png
+!/Tests/
+/Tests/*
+!/Tests/*.cs
+!/Tests/verify-*.ps1
+!/docs/
+/docs/*
+!/docs/ui/
+/docs/ui/*
+!/docs/ui/home-day.png
+!/docs/ui/home-night.png
+!/docs/ui/frame-menu.png
+!/docs/ui/new-frame.png
+!/docs/ui/rename-frame.png
