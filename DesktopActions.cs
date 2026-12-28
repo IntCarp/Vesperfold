@@ -210,6 +210,7 @@ internal sealed partial class DesktopActions : IDisposable
 
     internal void ResetGesture()
     {
+        CancelBlankInput();
         unchecked { generation++; }
         gesture.Clear();
     }
@@ -219,7 +220,7 @@ internal sealed partial class DesktopActions : IDisposable
         ResetGesture();
         if (disposed) { DoubleClickError="Vesperfold 正在退出。"; return false; }
         string error;
-        bool success=SetMouse(enabled || menuReceiver!=null,out error);
+        bool success=SetMouse(enabled || blankInput || menuReceiver!=null,out error);
         doubleClickRequested=success && enabled;
         DoubleClickError=error;
         return success;
@@ -234,11 +235,11 @@ internal sealed partial class DesktopActions : IDisposable
         unchecked { menuGeneration++; }
         // A WPF preview click may dismiss the menu before its WM_INPUT is
         // dequeued. Never send an earlier packet to the next consumer.
-        discardOlderInput=mouse!=null && (doubleClickRequested || receive!=null);
+        discardOlderInput=mouse!=null && (doubleClickRequested || blankInput || receive!=null);
         routeChangedAt=Environment.TickCount;
         menuReceiver=null;
         string error;
-        if (!SetMouse(doubleClickRequested || receive!=null,out error)) return false;
+        if (!SetMouse(doubleClickRequested || blankInput || receive!=null,out error)) return false;
         menuReceiver=receive;
         return true;
     }
@@ -315,12 +316,14 @@ internal sealed partial class DesktopActions : IDisposable
             if (press!=null) dispatcher.BeginInvoke(DispatcherPriority.Input,press);
             return;
         }
-        if (!doubleClickRequested || (buttons!=0 && discardOlderInput && BeforeRouteChange(GetMessageTime()))) return;
+        if ((!doubleClickRequested&&!blankInput) || (buttons!=0 && discardOlderInput && BeforeRouteChange(GetMessageTime()))) return;
         // The common motion-only path does not allocate, enumerate windows,
         // or dispatch more messages. A drag that returns to its start is invalid.
-        if (buttons==0 && !gesture.Held) return;
+        if (buttons==0 && !gesture.Held && !blankHeld) return;
         uint position=GetMessagePos();
         var point=new Point(unchecked((short)position),unchecked((short)(position>>16)));
+        if(blankInput)ObserveBlankInput(buttons,point);
+        if(!doubleClickRequested)return;
         if (buttons==0) { gesture.Move(point,dragX,dragY); return; }
 
         bool swapped=GetSystemMetrics(23)!=0;
@@ -508,6 +511,7 @@ internal sealed partial class DesktopActions : IDisposable
         if (disposed) return;
         menuReceiver=null;
         unchecked { menuGeneration++; }
+        blankInput=false;
         EnableDoubleClick(false);
         disposed = true;
         blankTarget=null;

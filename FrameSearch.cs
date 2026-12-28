@@ -46,12 +46,7 @@ internal sealed partial class Frame {
         if(!FrameSearching||!IsVisible||Desk.Testing)return;
         // NativeLayer uses WS_EX_NOACTIVATE for desktop clicks. Only explicit
         // text input requests keyboard activation. Keep the window style intact.
-        if(!IsActive)Activate();
-        // WPF can mark the editor focused even if the thread's Win32 focus
-        // stayed on the previous HWND. Only activate our own UI-thread window
-        // for an explicit request to type. Never retry in the background.
-        var window=Hwnd;
-        if(window!=IntPtr.Zero&&ActiveThreadWindow()!=window)ActivateThreadWindow(window);
+        ActivateForInput();
         if(!FrameSearching||!IsVisible)return;
         frameQuery.Focus();
     }

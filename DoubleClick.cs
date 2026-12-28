@@ -27,6 +27,7 @@ internal static partial class Desk {
     static void SyncDoubleClick(){
         ResetInput();
         if(Actions==null)return;
+        SyncBlankInput();
         bool on=NeedsDesktopInput();
         if(Actions.EnableDoubleClick(on))return;
         if(on){
@@ -110,7 +111,7 @@ internal sealed partial class Frame {
             frame.lastFile=null;
             // Alt requests export to Explorer and should keep a multi-selection.
             group=(mods==ModifierKeys.None||mods==ModifierKeys.Alt)&&
-                frame.selected.Count>1&&frame.selected.Contains(file);
+                frame.selected.Contains(file)&&frame.MultipleSelected;
             if(!group)frame.Select(file,mods);
             held=frame.selected.Contains(file);
             return held;

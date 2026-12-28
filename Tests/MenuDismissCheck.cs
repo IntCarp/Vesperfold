@@ -30,6 +30,37 @@ internal static partial class Desk {
 }
 internal sealed partial class Frame {
     internal bool MenuPausedHover {get{return hoverPaused;}}
+    internal void VerifyFileMenus(Action<bool,string> check){
+        foreach(var kind in new[]{"","map","recent","freq"}){
+            Model.Kind=kind;
+            Model.Source=kind=="map"?Desk.Dirs[0]:"";
+            var actions=MenuFor(null).Items.OfType<MenuItem>().SingleOrDefault(m=>m.Header as string=="新建与粘贴");
+            if(Model.Regular||Model.Map){
+                check(actions!=null&&actions.IsEnabled&&actions.Items.OfType<MenuItem>().Select(m=>m.Header as string)
+                    .SequenceEqual(new[]{"新建文件夹…","新建文本文档…","粘贴…","粘贴为快捷方式…"}),
+                    "file menu at destination "+(Model.Map?"mapped folder":"regular frame"));
+                if(Model.Map){
+                    Model.Error="目录不可用";
+                    check(!MenuFor(null).Items.OfType<MenuItem>().Single(m=>m.Header as string=="新建与粘贴").IsEnabled,
+                        "unavailable mapping disables write commands");
+                    Model.Error="";
+                }
+            }else check(actions==null,"read-only activity menu has no write destination "+kind);
+        }
+        Model.Kind="";Model.Source="";Model.Fold=false;
+        Model.Items.AddRange(new[]{Path.Combine(Desk.Dirs[0],"first.txt"),Path.Combine(Desk.Dirs[0],"second.txt")});
+        foreach(bool list in new[]{false,true}){
+            Model.List=list;Build();UpdateLayout();
+            var file=Model.Items[1];
+            var tile=tiles.Children.OfType<Border>().Single(t=>Desk.Eq(t.Tag as string,file));
+            var at=MenuAnchor(file);
+            var area=new Rect(tile.TranslatePoint(new Point(),this),tile.RenderSize);
+            check(area.Contains(at)&&at!=MenuAnchor(Model.Items[0]),"keyboard anchor belongs to the selected "+(list?"row":"icon"));
+            var keyboard=PositionedMenu(file,at);
+            check(keyboard.Placement==PlacementMode.RelativePoint&&keyboard.HorizontalOffset==at.X&&keyboard.VerticalOffset==at.Y&&
+                PositionedMenu(file,null).Placement==PlacementMode.MousePoint,"fallback keeps keyboard placement separate from right-click");
+        }
+    }
 }
 internal sealed partial class DesktopActions {
     // No dispatcher pump or OS input while registered. Native windows are used
@@ -216,6 +247,8 @@ internal sealed partial class MenuDismiss {
             ProbeSharedReceiver(frame,root);
             Probe(frame,root,main.Handle);
         }
+        frame.Show();
+        frame.VerifyFileMenus(Check);
         frame.Close();
         var meter=new MeterWindow(true);
         try{

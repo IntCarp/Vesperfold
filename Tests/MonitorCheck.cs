@@ -104,8 +104,29 @@ internal static partial class Desk {
             w.Apply(m);w.Show();Flush();
             var grip=Children<Border>(w).Single(b=>b.Cursor==Cursors.SizeNWSE);
             Func<double,bool> hit=d=>ReferenceEquals(w.InputHitTest(new Point(w.ActualWidth-d,w.ActualHeight-d)),grip);
+            var area=new RectPx(-PX(1450),-PX(190),PX(1320),PX(990));
+            var start=new RectPx(area.X+PX(22),area.Y+PX(31),PX(w.Width),PX(w.Height));
+            var pointer=new PosPx(start.Right-4,start.Bottom-6);
+            var delta=new PosPx(pointer.X+PX(40),pointer.Y+PX(20));
+            foreach(int locks in new[]{3,2,1}){
+                Data.Locked=(locks&2)!=0;m.Locked=(locks&1)!=0;
+                w.Apply(m);Flush();
+                Verify(!grip.IsVisible&&!grip.IsHitTestVisible&&!grip.IsEnabled&&!hit(1)&&!hit(20),
+                    "layout lock removes and disables grip "+locks);
+                var action=w.Menu().Items.OfType<MenuItem>().Single(i=>(string)i.Header=="锁定位置和大小");
+                Verify(action.IsChecked&&action.IsEnabled==!Data.Locked,"individual lock obeys global override "+locks);
+                foreach(bool resize in new[]{false,true}){
+                    DragStep(w,"BeginDrag",resize,pointer,start,area);
+                    Verify(!Busy,"locked gesture refused before capture "+resize+" "+locks);
+                    DragStep(w,"Follow",delta);DragStep(w,"EndDrag",true);Flush();
+                    Verify(!Busy&&!HasUndo&&!dirty&&!m.Positioned&&!m.Fold&&w.Position.Size==start.Size,
+                        "rejected gesture never moves, resizes, folds, or saves "+resize+" "+locks);
+                }
+            }
+            Data.Locked=m.Locked=false;w.Apply(m);Flush();
             Verify(hit(.25)&&hit(21.9)&&grip.ActualWidth>=22&&grip.ActualHeight>=22&&
-                ((SolidColorBrush)grip.Background).Color.A>0,"clear background grip reaches both outside edges under both position locks");
+                grip.IsEnabled&&grip.IsHitTestVisible&&((SolidColorBrush)grip.Background).Color.A>0,
+                "unlock restores both outside edges of the clear grip");
             var hatch=(System.Windows.Shapes.Path)grip.Child;
             Verify(hatch.Data!=null&&((SolidColorBrush)hatch.Stroke).Color.A>0&&((SolidColorBrush)hatch.Stroke).Color.A<255,"visible translucent resize lines");
             m.Fold=true;w.Apply(m);Flush();
@@ -113,9 +134,28 @@ internal static partial class Desk {
             m.Fold=false;m.ClickThrough=true;w.Apply(m);Flush();
             Verify(!grip.IsVisible&&!hit(1),"mouse pass-through removes sizing affordance");
             m.ClickThrough=false;w.Apply(m);Flush();
-            var area=new RectPx(-PX(1450),-PX(190),PX(1320),PX(990));
-            var start=new RectPx(area.X+PX(22),area.Y+PX(31),PX(w.Width),PX(w.Height));
-            var pointer=new PosPx(start.Right-4,start.Bottom-6);
+            DragStep(w,"BeginDrag",false,pointer,start,area);
+            DragStep(w,"Follow",delta);
+            Verify(Busy&&w.LockAnchor==start,"locking during a move uses the pre-drag anchor");
+            Data.Locked=true;w.Apply(m);DragStep(w,"EndDrag",true);Flush();
+            Verify(!Busy&&!HasUndo&&!dirty&&!m.Positioned&&!m.Fold&&!grip.IsVisible,
+                "global lock during move cancels capture without pinning the transient location");
+            Data.Locked=false;w.Apply(m);Flush();
+            DragStep(w,"BeginDrag",true,pointer,start,area);
+            DragStep(w,"Follow",delta);
+            Verify(Until(()=>w.Position.Size!=start.Size,1000),"resize preview applied before locking");
+            DragStep(w,"Follow",new PosPx(delta.X+PX(22),delta.Y+PX(10)));
+            m.Locked=true;
+            w.RaiseEvent(new MouseEventArgs(Mouse.PrimaryDevice,0){RoutedEvent=Mouse.LostMouseCaptureEvent});
+            Flush();
+            Verify(!Busy&&!HasUndo&&!dirty&&!m.Positioned&&!m.Fold&&w.Position.Size==start.Size&&!grip.IsVisible,
+                "individual lock at capture loss reverts rendered size and discards queued deltas");
+            m.Locked=false;w.Apply(m);Flush();
+            DragStep(w,"BeginDrag",true,pointer,start,area);
+            DragStep(w,"Follow",delta);Data.Locked=true;
+            Verify(Until(()=>!Busy,1000)&&!HasUndo&&!dirty&&w.Position.Size==start.Size&&!grip.IsVisible,
+                "queued resize cannot reapply after global lock");
+            Data.Locked=false;w.Apply(m);Flush();
             DragStep(w,"BeginDrag",true,pointer,start,area);
             DragStep(w,"EndDrag",true);
             Verify(!Busy&&!HasUndo&&!m.Fold&&!m.Positioned,"clicking grip alone does not fold or pin");
@@ -129,7 +169,7 @@ internal static partial class Desk {
             DragStep(w,"Follow",new PosPx(pointer.X+PX(832)-start.Width,pointer.Y+PX(124)-start.Height));
             w.RaiseEvent(new MouseEventArgs(Mouse.PrimaryDevice,0){RoutedEvent=Mouse.LostMouseCaptureEvent});
             Flush();var saved=Data.Monitor;
-            Verify(!Busy&&undo.Count==1&&dirty&&saved.Width==832&&saved.CustomHeight==124&&saved.Locked&&
+            Verify(!Busy&&undo.Count==1&&dirty&&saved.Width==832&&saved.CustomHeight==124&&!saved.Locked&&
                 saved.Positioned&&saved.X==start.X&&saved.Y==start.Y,"loss of capture commits once and pins the same top-left");
             var restored=Read(new MemoryStream(Encode(Data))).Monitor;
             Verify(restored.Width==832&&restored.CustomHeight==124&&restored.Mask==511&&restored.Drives=="CF","saved size and EC mask survive XML round-trip");
@@ -141,8 +181,9 @@ internal static partial class Desk {
             var rows=Children<MonitorView>(w).Single().RowDefinitions.Cast<RowDefinition>().Where(r=>r.Height.Value>0).ToArray();
             Verify(Data.Monitor.CustomHeight==510&&!Children<ScrollViewer>(w).Any()&&rows.Length==11&&rows.All(r=>r.ActualHeight>24)&&
                 !Busy&&undo.Count==2,"enlarging fills selected rows while keeping one undo per gesture");
-            w.Apply(Data.Monitor);Flush();
+            Data.Monitor.Locked=true;w.Apply(Data.Monitor);Flush();
             var reset=w.Menu().Items.OfType<MenuItem>().Single(i=>(string)i.Header=="恢复自动尺寸");
+            Verify(reset.IsEnabled&&!grip.IsVisible,"explicit size reset remains available when locked");
             reset.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent,reset));
             Verify(Data.Monitor.CustomHeight==0&&Data.Monitor.Width==MonitorOptions.DefaultWidth&&Data.Monitor.Positioned&&
                 Data.Monitor.Locked&&Data.Monitor.X==start.X&&Data.Monitor.Y==start.Y&&undo.Count==3,"context menu reset keeps locked anchor");
@@ -181,6 +222,13 @@ internal static partial class Desk {
         var latest=samples[samples.Count-1];
         Verify(latest.Memory>0&&latest.Memory<=100&&latest.Cpu>=0&&latest.Cpu<=100,"real memory and CPU aggregate are in range");
         var running=pump;var first=samples[0];
+        var grip=Children<Border>(meter).Single(b=>b.Cursor==Cursors.SizeNWSE);
+        opt.Positioned=true;
+        foreach(bool locked in new[]{true,false}){
+            Data.Locked=locked;ApplyMeter();Flush();
+            Verify(meter.Hwnd==window&&grip.IsVisible==!locked&&grip.IsEnabled==!locked&&
+                ReferenceEquals(running,pump)&&!HasUndo&&!dirty,"global lock refreshes existing widget without restarting it "+locked);
+        }
         NativeLayer.ClickThrough(meter,true);
         foreach(bool day in new[]{true,false}){
             SetDay(day);Flush();SyncSampling();

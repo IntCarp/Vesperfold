@@ -426,14 +426,21 @@ internal static partial class NativeFileMenu
         }
     }
 
-    internal static bool Show(Window owner,string[] files,Action rename,Action organize)
+    static bool MenuLocation(System.Drawing.Point? screen,out Point point)
+    {
+        if (!screen.HasValue) return GetCursorPos(out point);
+        point=new Point{X=screen.Value.X,Y=screen.Value.Y};
+        return true;
+    }
+
+    internal static bool Show(Window owner,string[] files,Action rename,Action organize,System.Drawing.Point? screen)
     {
         if (Desk.Testing || owner==null || !owner.CheckAccess() || !owner.IsVisible ||
             Thread.CurrentThread.GetApartmentState()!=ApartmentState.STA) return false;
         if (active) return true;
         Point point;
         var source=PresentationSource.FromVisual(owner) as HwndSource;
-        if (source==null || source.IsDisposed || !GetCursorPos(out point)) return false;
+        if (source==null || source.IsDisposed || !MenuLocation(screen,out point)) return false;
         bool shown=false;
         Action next=null;
         active=true;

@@ -14,7 +14,7 @@ internal sealed class MeterPanel
     readonly Window window;
     readonly MonitorOptions initial,draft;
     readonly bool preview;
-    bool saving,editedDisplay,editedFold,editedWidth,resetPosition;
+    bool saving,editedDisplay,editedFold,editedWidth,editedLock,resetPosition;
     readonly StackPanel controls = new StackPanel();
     readonly MonitorView view = new MonitorView();
     readonly ScrollViewer viewport=new ScrollViewer{CanContentScroll=false,Focusable=false,
@@ -41,7 +41,7 @@ internal sealed class MeterPanel
     readonly TextBlock passNote = Art.Text("",11.5,Art.Muted);
     readonly TextBlock hint = Art.Text("",12,Art.Muted);
     static readonly string[] labels={"CPU","内存","GPU","网络收发","磁盘读写","可用空间","CPU 温度","GPU 温度","EC 热区"};
-    CheckBox display;
+    CheckBox display,layoutLock;
     Button reset,fold;
     Slider opacity,widthSlider;
     int renderedMask=-1;
@@ -64,6 +64,13 @@ internal sealed class MeterPanel
     }
     public static Window Preview(){return new MeterPanel(true,0,0).window;}
     public static Window Preview(double width,double height){return new MeterPanel(true,width,height).window;}
+    internal static void SyncLock()
+    {
+        var panel=current;
+        if(panel==null||panel.saving)return;
+        if(panel.layoutLock.IsEnabled==Desk.Data.Locked||(!panel.editedLock&&panel.draft.Locked!=Desk.Data.Monitor.Locked))
+            panel.RefreshPlacement();
+    }
     public static void UpdateSample()
     {
         var panel=current;
@@ -169,6 +176,7 @@ internal sealed class MeterPanel
         var live=Desk.Data.Monitor;
         if(!editedDisplay)display.IsChecked=draft.Enabled=live.Enabled;
         if(!editedFold)draft.Fold=live.Fold;
+        if(!editedLock)draft.Locked=live.Locked;
         if(!resetPosition)draft.Positioned=live.Positioned;
         if(!editedWidth)widthSlider.Value=draft.Width=live.Width;
         draft.CustomHeight=live.CustomHeight;
@@ -187,7 +195,7 @@ internal sealed class MeterPanel
         if(initial.ClearPanel!=draft.ClearPanel)next.ClearPanel=draft.ClearPanel;
         if(initial.UseAccent!=draft.UseAccent)next.UseAccent=draft.UseAccent;
         if(initial.ClickThrough!=draft.ClickThrough)next.ClickThrough=draft.ClickThrough;
-        if(initial.Locked!=draft.Locked&&!Desk.Data.Locked)next.Locked=draft.Locked;
+        if(editedLock&&!Desk.Data.Locked)next.Locked=draft.Locked;
         if(editedWidth)next.Width=draft.Width;
         if(initial.Alpha!=draft.Alpha)next.Alpha=draft.Alpha;
         if(initial.Period!=draft.Period)next.Period=draft.Period;
@@ -271,15 +279,16 @@ internal sealed class MeterPanel
         if(right!=null)Art.Put(bar,right,2);
         controls.Children.Add(bar);
     }
-    void Pair(string a,bool one,Action<bool> changeA,string b,bool two,Action<bool> changeB,bool leftEnabled=true)
+    CheckBox Pair(string a,bool one,Action<bool> changeA,string b,bool two,Action<bool> changeB)
     {
         var row=Art.GridOf(-1,-1);
-        var toggle=Switch(a,one,changeA);toggle.IsEnabled=leftEnabled;
+        var toggle=Switch(a,one,changeA);
         var left=Art.Put(row,Dialogs.Row(a,toggle),0);
         left.Margin=new Thickness(0,5,13,5);
         var right=Art.Put(row,Dialogs.Row(b,Switch(b,two,changeB)),1);
         right.Margin=new Thickness(12,5,0,5);
         controls.Children.Add(row);
+        return toggle;
     }
     Slider Range(string label,int lo,int hi,int start,TextBlock value,Action<int> change)
     {
@@ -319,15 +328,14 @@ internal sealed class MeterPanel
         widthSlider=Range("面板宽度",MonitorOptions.MinWidth,MonitorOptions.MaxWidth,draft.Width,widthText,n=>{
             if(n!=draft.Width){editedWidth=true;draft.Width=n;Redraw();}
         });
-        widthSlider.ToolTip="拖动桌面组件右下角可调整宽高，右键选择“恢复自动尺寸”。";
         opacity=Range("背景不透明度",5,90,(int)Math.Round(draft.Alpha*100/255.0),alphaText,
             n=>{draft.Alpha=(int)Math.Round(255.0*n/100.0);Redraw();});
         Pair("无边框",draft.Borderless,on=>{draft.Borderless=on;Redraw();},
             "全透明背景",draft.ClearPanel,on=>{draft.ClearPanel=on;Redraw();});
         controls.Children.Add(Dialogs.AccentChoice(Switch("边框跟随 Windows 强调色",draft.UseAccent,on=>{draft.UseAccent=on;Redraw();})));
         Section("03","桌面交互");
-        Pair(Desk.Data.Locked?"全局已锁定":"锁定位置",Desk.Data.Locked||draft.Locked,on=>{draft.Locked=on;Redraw();},
-            "鼠标穿透",draft.ClickThrough,on=>{draft.ClickThrough=on;Redraw();},!Desk.Data.Locked);
+        layoutLock=Pair("锁定布局",draft.Locked,on=>{editedLock=true;draft.Locked=on;Redraw();},
+            "鼠标穿透",draft.ClickThrough,on=>{draft.ClickThrough=on;Redraw();});
         passNote.TextWrapping=TextWrapping.Wrap;passNote.Margin=new Thickness(0,1,0,7);controls.Children.Add(passNote);
         var pos=Art.GridOf(-1,0);
         Art.Put(pos,location,0);
@@ -430,12 +438,19 @@ internal sealed class MeterPanel
         widthText.Text=draft.Width+" DIP";
         alphaText.Text=draft.ClearPanel?"0 %":Math.Round(draft.Alpha*100/255.0)+" %";
         opacity.IsEnabled=!draft.ClearPanel;opacity.Opacity=draft.ClearPanel?.38:1;
+        bool locked=draft.Locked||Desk.Data.Locked;
+        layoutLock.IsEnabled=!Desk.Data.Locked;
+        layoutLock.IsChecked=locked;
+        layoutLock.ToolTip=Desk.Data.Locked?"已全局锁定位置和大小":"锁定位置和大小，仍可在此处调整宽度";
+        widthSlider.ToolTip=locked?"锁定时仍可通过设置调整宽度。":"拖动桌面组件右下角可调整宽高，右键选择“恢复自动尺寸”。";
         passNote.Foreground=Art.Solid(draft.ClickThrough?Lab.Orange:Art.Muted);
-        passNote.Text=draft.NaturalHeight>Math.Min(draft.ExpandedHeight,SystemParameters.WorkArea.Height)?
-            (draft.ClickThrough?"请关闭鼠标穿透以滚动查看其余指标，或减少显示项目。":"滚轮可查看更多指标。拖动桌面组件右下角可调整宽高。"):
-            draft.ClickThrough?"鼠标可直接操作壁纸，可从托盘重新打开监控设置。":
-            "拖动桌面组件右下角调整宽高，右键选择“恢复自动尺寸”。";
-        reset.IsEnabled=draft.Positioned&&!draft.Locked&&!Desk.Data.Locked;
+        bool overflow=draft.NaturalHeight>Math.Min(draft.ExpandedHeight,SystemParameters.WorkArea.Height);
+        string lockHint=Desk.Data.Locked?"已全局锁定位置和大小。":locked?"已锁定位置和大小。":"";
+        passNote.Text=lockHint+(draft.ClickThrough?
+            (overflow?"请关闭鼠标穿透以滚动查看其余指标。":"鼠标穿透已开启，可从托盘重新打开监控设置。"):
+            overflow?"滚轮可查看更多指标。":locked?"仍可在此处调整宽度。":
+            "拖动桌面组件右下角调整宽高，右键选择“恢复自动尺寸”。");
+        reset.IsEnabled=draft.Positioned&&!locked;
         location.Text=draft.Positioned?"手动定位   "+draft.X+" , "+draft.Y:"自动定位";
         fold.Content=draft.Fold?"展开并恢复采集":"收起并暂停采集";
         fold.Foreground=Art.Solid(draft.Fold?Art.Mint:Art.Ink);

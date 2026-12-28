@@ -247,6 +247,7 @@ internal static partial class Desk {
         foreach(var w in windows)if(!w.IsVisible)w.Show();
         ApplyMeter();Order();Activity.Tick();Soon();
         if(Data.Managed)NativeLayer.CoverIcons();else NativeLayer.RestoreIcons();
+        SyncBlankInput();
     }
     static void Order(){
         if(!Testing)NativeLayer.ObserveDesktop(LiveSourcesAllowed&&
@@ -382,6 +383,7 @@ internal static partial class Desk {
         SetDesktop(true,true,gesture);
     }
     static void SetDesktop(bool hidden,bool wallpaper,bool gesture){
+        EndPasteTargets();
         Hidden=hidden;clean=wallpaper;hiddenByGesture=wallpaper&&gesture;
         if(!clean)returnToSystem=false;
         SyncDoubleClick();hideAttempts=0;Hub.DesktopChanged();

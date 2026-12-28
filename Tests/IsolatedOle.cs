@@ -461,6 +461,17 @@ internal static partial class Desk {
         Pixel corner=ScreenPixel(frame,new Point(frame.Width-1,frame.Height-1));
         CheckDrop(WaitHit(()=>IsolatedOle.WindowFromPoint(corner)==frame.Hwnd)&&!DesktopActions.EmptyForGesture(corner),
             "a transparent borderless resize corner remains a native hit and cannot hide the desktop");
+        foreach(bool global in new[]{false,true}){
+            frame.Model.Locked=!global;Data.Locked=global;
+            Refresh();ShowScene(area);
+            CheckDrop(WaitHit(()=>IsolatedOle.WindowFromPoint(corner)==SceneHost.View),
+                "locked clear corner passes through to the desktop without a resize target");
+            frame.CheckLockedStart();
+            frame.Model.Locked=Data.Locked=false;
+            Refresh();ShowScene(area);
+            CheckDrop(WaitHit(()=>IsolatedOle.WindowFromPoint(corner)==frame.Hwnd),
+                "unlock immediately restores the physical resize corner");
+        }
         var blank=new Pixel(area.Left+area.Width/2,area.Top+area.Height/2);
         CheckDrop(IsolatedOle.WindowFromPoint(blank)==SceneHost.View&&DesktopActions.EmptyForGesture(blank),
             "the real empty desktop path recognizes the isolated DefView");
@@ -632,8 +643,28 @@ internal static partial class Desk {
             CheckDrop(initial.SequenceEqual(Encode(Data))&&!HasUndo,"undo restores the entire left-column layout");
             EndDropCheck();
             Console.WriteLine("COMPLETE 3 physical-coordinate system DoDragDrop calls with mock shell");
+            FileKeyScene(area);
             SearchScene(area);
         }
+    }
+    static void FileKeyScene(Area area){
+        Console.WriteLine("TEST routed icon clicks and keyboard selection on both surfaces");
+        Data=new Layout{Managed=true,ClearPanel=true,Borderless=true};
+        Data.Loose.AddRange(new[]{SamplePath("one.txt"),SamplePath("two.txt")});
+        var box=new Box{Name="文件按键",X=area.Right-PX(354),Y=area.Top+PX(58),W=PX(330),H=PX(278),Locked=true};
+        box.Items.AddRange(new[]{SamplePath("three.txt"),SamplePath("four.txt")});
+        Data.Boxes.Add(box);Refresh();ShowScene(area);
+        var before=Encode(Data);
+        using(var app=new SceneHost.OrdinaryWindow(new Pixel(area.Left+area.Width/2,area.Top+area.Height/2))){
+            NativeLayer.Recheck=Order;
+            try{
+                LeftIcons.TestFileKeys(app.Handle,Key.Down);
+                windows.Single(f=>f.Model==box).TestFileKeys(app.Handle,Key.Right);
+            }finally{NativeLayer.Recheck=null;}
+        }
+        CheckDrop(Testing&&before.SequenceEqual(Encode(Data))&&!HasUndo,"routed selection leaves both lists and undo history unchanged");
+        EndDropCheck();
+        Console.WriteLine("COMPLETE isolated file keyboard focus and selection");
     }
     static void SearchScene(Area area){
         Console.WriteLine("TEST WPF frame search with an overlapping ordinary window");
@@ -731,6 +762,61 @@ internal static partial class Desk {
 }
 
 internal sealed partial class Frame {
+    internal void CheckLockedStart(){
+        if(!IsolatedOle.Own(Hwnd)||!Locked)throw new InvalidOperationException();
+        var e=new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left){
+            RoutedEvent=MouseLeftButtonDownEvent};
+        grip.RaiseEvent(e);
+        IsolatedOle.Check(!tracking&&!resizing&&!IsMouseCaptured&&!Desk.Busy&&!ForceCursor&&!Desk.HasUndo,
+            "even a queued left press cannot start resizing a locked window");
+    }
+    bool fileEvent;
+    bool IsolatedFileAllowed {
+        get{return fileEvent&&Desk.Testing&&Desk.Actions==null&&IsolatedOle.Own(Hwnd)&&SceneHost.Shell!=IntPtr.Zero;}
+    }
+    // These APIs affect only this thread's input queue. Never simulate device
+    // input, change the shared clipboard or issue commands against real paths.
+    [DllImport("user32")] static extern bool GetKeyboardState([Out] byte[] keys);
+    [DllImport("user32")] static extern bool SetKeyboardState(byte[] keys);
+    bool RouteFileKey(Key key,bool ctrl=false){
+        if(!IsolatedFileAllowed)throw new InvalidOperationException("private file fixture required");
+        var e=new KeyEventArgs(Keyboard.PrimaryDevice,PresentationSource.FromVisual(root),Environment.TickCount,key){
+            RoutedEvent=Keyboard.PreviewKeyDownEvent};
+        var original=new byte[256];
+        if(!GetKeyboardState(original))throw new Win32Exception();
+        var state=new byte[256];
+        if(ctrl)state[0x11]=state[0xa2]=0x80;
+        if(!SetKeyboardState(state))throw new Win32Exception();
+        try{
+            if(Keyboard.Modifiers!=(ctrl?ModifierKeys.Control:ModifierKeys.None))throw new InvalidOperationException("unexpected modifiers");
+            root.RaiseEvent(e);
+        }finally{if(!SetKeyboardState(original))throw new Win32Exception();}
+        FrameDropCheck.Pump();
+        return e.Handled;
+    }
+    internal void TestFileKeys(IntPtr app,Key direction){
+        var items=CommandOrder();
+        if(!Desk.Testing||!IsolatedOle.Own(Hwnd)||!IsolatedOle.Own(app)||SceneHost.Shell==IntPtr.Zero||
+           items.Length!=2||items.Any(p=>Path.GetDirectoryName(p)!=Desk.Dirs[0]))
+            throw new InvalidOperationException("file fixture expected");
+        string scope=Loose?"desktop":"locked frame";
+        var tile=tiles.Children.OfType<Border>().Single(t=>Desk.Eq((string)t.Tag,items[0]));
+        IsolatedOle.Check(SceneHost.ActivateLocal(app)&&!IsActive&&SceneHost.NoActivate(Hwnd),scope+" starts inactive");
+        try{
+            fileEvent=true;
+            var down=new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left){RoutedEvent=MouseLeftButtonDownEvent};
+            var up=new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left){RoutedEvent=MouseLeftButtonUpEvent};
+            tile.RaiseEvent(down);tile.RaiseEvent(up);
+            FrameDropCheck.Pump();
+            IsolatedOle.Check(down.Handled&&up.Handled&&Selection().Single()==items[0]&&SceneHost.Above(app,Hwnd)&&
+                SceneHost.NativeFocus(Hwnd)&&FileKeyFocus(),scope+" icon focuses its native window and WPF root without lifting it");
+            IsolatedOle.Check(RouteFileKey(direction)&&Selection().Single()==items[1],scope+" arrow selects the next icon");
+            IsolatedOle.Check(RouteFileKey(Key.A,true)&&Selection().SequenceEqual(items),scope+" Ctrl+A selects both icons");
+            IsolatedOle.Check(RouteFileKey(Key.Escape)&&Selection().Length==0,scope+" Esc clears selected files");
+            IsolatedOle.Check(SceneHost.ActivateLocal(app)&&!RouteFileKey(Key.A,true)&&Selection().Length==0,
+                scope+" ignores Ctrl+A after focus returns to the application");
+        }finally{fileEvent=false;if(tile.IsMouseCaptured)tile.ReleaseMouseCapture();}
+    }
     bool searchEvent;
     bool IsolatedQueryAllowed {
         get{

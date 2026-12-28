@@ -165,6 +165,9 @@ internal static partial class NativeFileMenu
     internal static void Verify(string first,string second,string nested,string folder,string link)
     {
         Check(Marshal.SizeOf(typeof(InvokeInfo))==104,"x64 CMINVOKECOMMANDINFOEX layout");
+        Point position;
+        Check(MenuLocation(new System.Drawing.Point(-1789,364),out position)&&position.X==-1789&&position.Y==364,
+            "keyboard menu uses signed screen coordinates without querying the pointer");
         using (var test=new Session()) test.VerifyRouting();
         VerifyOne("Unicode file",new[]{first},true);
         VerifyOne("folder",new[]{folder},true);

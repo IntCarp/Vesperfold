@@ -55,6 +55,10 @@ internal static class NativeLayer
         if(settle!=null)settle.Stop();
         if(foregroundHook!=None){UnhookWinEvent(foregroundHook);foregroundHook=None;}
     }
+    internal static bool DesktopHasFocus(){
+        IntPtr hwnd=GetForegroundWindow();
+        return hwnd!=None&&(hwnd==lastHost||hwnd==lastShell||hwnd==GetShellWindow());
+    }
     static void ForegroundChanged(IntPtr hook,uint type,IntPtr hwnd,int obj,int child,uint thread,uint time){
         if(!observing||hook!=foregroundHook||type!=EVENT_SYSTEM_FOREGROUND)return;
         bool desktop=hwnd!=None&&(hwnd==lastHost||hwnd==lastShell||hwnd==GetShellWindow());

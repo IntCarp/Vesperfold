@@ -224,7 +224,7 @@ internal sealed partial class Frame {
         if(!Loose){
             // Nonzero pixels are required for a transparent layered window
             // to receive a real OLE drop. No extra input plane at rest.
-            root.Background=on?Tone(1):null;
+            root.Background=on||pasteSurface?Tone(1):null;
         }
         if(!on){
             if(!Loose)HoverDrop(false);

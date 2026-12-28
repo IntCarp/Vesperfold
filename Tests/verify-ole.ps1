@@ -19,6 +19,9 @@ try{
         'NativeLayer.cs'=@('[DllImport("user32")] static extern IntPtr GetShellWindow();','static IntPtr GetShellWindow(){return SceneHost.Shell;}')
         'DesktopDrop.cs'=@('!Desk.Testing && Desk.LiveSourcesAllowed','Desk.Testing && SceneHost.Shell!=IntPtr.Zero && Desk.LiveSourcesAllowed')
         'FrameSearch.cs'=@('!FrameSearching||!IsVisible||Desk.Testing','!FrameSearching||!IsVisible||(Desk.Testing&&!IsolatedQueryAllowed)')
+        # 非输入桌面不能拿到全局前台。仅在私有窗口中以本线程的活动窗口替代这项判断。
+        'FileSelection.cs'=@('Desk.Testing||!IsVisible||!Desk.LiveSourcesAllowed','(Desk.Testing&&!IsolatedFileAllowed)||!IsVisible||!Desk.LiveSourcesAllowed')
+        'FileKeys.cs'=@('FileForeground()==Hwnd','IsolatedFileAllowed&&SceneHost.ActiveLocal(Hwnd)')
     }
     foreach($file in $overrides.Keys){
         $i=[Array]::IndexOf($src,$file)

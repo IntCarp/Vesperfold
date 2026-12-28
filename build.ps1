@@ -13,7 +13,7 @@ if($Icon -or !(Test-Path .\Vesperfold.ico)){
         if($LASTEXITCODE){throw '写入应用图标失败'}
     }finally{if(Test-Path -LiteralPath $gen -PathType Leaf){Remove-Item -LiteralPath $gen}}
 }
-$src=@('Brand.cs','Desk.cs','Models.cs','Catalog.cs','Art.cs','MenuDesign.cs','Frame.cs','FrameSearch.cs','HoverMotion.cs','FrameImages.cs','FrameMenu.cs','NativeFileMenu.cs','MenuDismiss.cs','Dialogs.cs','Hub.cs','Finder.cs','Activity.cs','LocalFiles.cs','NativeLayer.cs','DesktopActions.cs','DoubleClick.cs','ShellIcons.cs','SelfTest.cs','Lab.cs','TraySkin.cs','MapEntry.cs','Rules.cs','RuleList.cs','QuickDrop.cs','DesktopDrop.cs','DragItems.cs','DesktopPositions.cs','SystemAccent.cs','MeterHeat.cs','Telemetry.cs','MonitorView.cs','MeterRuntime.cs','MeterWindow.cs','MeterPanel.cs')
+$src=@('Brand.cs','Desk.cs','Models.cs','Catalog.cs','Art.cs','MenuDesign.cs','Frame.cs','FileSelection.cs','FileKeys.cs','BlankInput.cs','FileBand.cs','IconNavigation.cs','FrameSearch.cs','HoverMotion.cs','FrameImages.cs','FrameMenu.cs','NativeFileMenu.cs','MenuDismiss.cs','Dialogs.cs','Hub.cs','Finder.cs','Activity.cs','LocalFiles.cs','NativeLayer.cs','DesktopActions.cs','DoubleClick.cs','ShellIcons.cs','SelfTest.cs','Lab.cs','TraySkin.cs','MapEntry.cs','Rules.cs','RuleList.cs','QuickDrop.cs','DesktopDrop.cs','DragItems.cs','DesktopPositions.cs','SystemAccent.cs','MeterHeat.cs','Telemetry.cs','MonitorView.cs','MeterRuntime.cs','MeterWindow.cs','MeterPanel.cs')
 & "$root\csc.exe" @common /target:winexe "/out:$Out" /win32icon:Vesperfold.ico @src
 if($LASTEXITCODE){throw '编译失败'}
 }finally{Pop-Location}

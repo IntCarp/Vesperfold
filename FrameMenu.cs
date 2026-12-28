@@ -36,12 +36,16 @@ internal sealed partial class Frame {
                 Cmd(menu,"重命名…",()=>Editor.Rename(Model),37);
                 Cmd(menu,"外观设置…",()=>Editor.Show(Model),36);
                 AppearanceCommands(menu);
+                if(Model.Regular||Model.Map)DestinationCommands(menu);
                 Art.Rule(menu);
                 ViewCommands(menu);
                 Art.Rule(menu);
                 Cmd(menu,Folded?"展开整理框":transient?"固定展开":"收起整理框",Toggle,Folded?12:13);
-                var locked=Cmd(menu,Desk.Data.Locked?"已全局锁定":Model.Locked?"解锁位置":"锁定位置",
-                    ()=>Change(()=>Model.Locked=!Model.Locked),19,Model.ActiveLock);
+                var locked=Cmd(menu,Desk.Data.Locked?"已全局锁定":Model.Locked?"解锁位置和大小":"锁定位置和大小",
+                    delegate{
+                        if(Desk.Data.Locked)return;
+                        Desk.Snapshot();Model.Locked=!Model.Locked;Build();Desk.Changed();Hub.GroupsChanged();
+                    },19,Model.ActiveLock);
                 locked.IsEnabled=!Desk.Data.Locked;
                 if(Model.Map)Cmd(menu,"打开映射目录",()=>Desk.Open(Model.Source),3).ToolTip=Model.Source;
                 ManageCommands(Cmd(menu,"管理整理框",null,14));
@@ -61,6 +65,17 @@ internal sealed partial class Frame {
         var desktop=Cmd(menu,"桌面文件和文件夹",null,3);
         LocalFiles.Append(desktop,new string[0],Desk.Dirs[0],Desk.Renamed,Desk.AfterFile);
         desktop.IsEnabled=desktop.HasItems;
+    }
+
+    void DestinationCommands(ItemsControl menu){
+        var target=Cmd(menu,"新建与粘贴",null,3);
+        target.IsEnabled=!Model.Map||String.IsNullOrEmpty(Model.Error);
+        target.ToolTip=Model.Map?Model.Source:"文件保存在个人桌面，会自动加入此整理框";
+        Cmd(target,"新建文件夹…",()=>ExecuteFileKey(FileAction.NewFolder),3);
+        Cmd(target,"新建文本文档…",()=>ExecuteFileKey(FileAction.NewText),9);
+        Art.Rule(target);
+        Cmd(target,"粘贴…",()=>ExecuteFileKey(FileAction.Paste));
+        Cmd(target,"粘贴为快捷方式…",()=>ExecuteFileKey(FileAction.PasteLink));
     }
 
     static void DesktopCommands(ItemsControl menu){
@@ -111,12 +126,12 @@ internal sealed partial class Frame {
         if(visible.Count>1||Loose)Art.Rule(menu);
         if(visible.Count>1){
             SelectAllCommand(menu);
-            if(selected.Count>0)Cmd(menu,"取消选择",()=>{selected.Clear();PaintSelection();},16);
+            if(selected.Count>0)Cmd(menu,"取消选择",ClearFiles,16);
         }
     }
 
     void SelectAllCommand(ItemsControl menu){
-        Cmd(menu,"全选当前列表",()=>{selected.Clear();selected.UnionWith(visible);PaintSelection();},18);
+        Cmd(menu,"全选当前列表",SelectAllFiles,18);
     }
 
     void LooseSort(ItemsControl menu){
@@ -195,7 +210,42 @@ internal sealed partial class Frame {
         Cmd(menu,Model.Regular?"解散整理框…":Model.Map?"取消映射…":"关闭此列表…",()=>Desk.Remove(Model),16);
     }
 
-    void ShowMenu(string file){
+    void ShowKeyboardMenu(){
+        var selection=Selection();
+        string file=selection.FirstOrDefault(p=>Desk.Eq(p,CommandCursor))??
+            selection.FirstOrDefault(p=>selected.Contains(p))??selection.FirstOrDefault();
+        var owner=file==null?this:FileViews().FirstOrDefault(f=>f.selected.Contains(file))??this;
+        owner.ShowMenu(file,owner.MenuAnchor(file));
+    }
+
+    // Keep WPF placement in window DIPs. Only the native Shell popup needs
+    // screen pixels, including negative positions on secondary monitors.
+    Point MenuAnchor(string file){
+        var view=new Rect(viewer.TranslatePoint(new Point(),this),viewer.RenderSize);
+        if(file!=null){
+            var tile=tiles.Children.OfType<Border>().FirstOrDefault(t=>Desk.Eq(t.Tag as string,file));
+            if(tile!=null){
+                var area=new Rect(tile.TranslatePoint(new Point(),this),tile.RenderSize);
+                area.Intersect(view);
+                if(!area.IsEmpty&&area.Width>0&&area.Height>0)
+                    return new Point(ListMode?Math.Min(area.Right-1,area.Left+Picture+10):area.Right-1,
+                        area.Top+area.Height/2);
+            }
+        }
+        return new Point(view.Left+8,view.Top+8);
+    }
+
+    ContextMenu PositionedMenu(string file,Point? anchor){
+        var menu=MenuFor(file);
+        if(anchor.HasValue){
+            menu.Placement=PlacementMode.RelativePoint;
+            menu.HorizontalOffset=anchor.Value.X;
+            menu.VerticalOffset=anchor.Value.Y;
+        }
+        return menu;
+    }
+
+    void ShowMenu(string file,Point? anchor=null){
         Desk.Guard(delegate{
             if(file!=null&&!Desk.Testing){
                 if(Desk.Busy||!Desk.LiveSourcesAllowed||!IsVisible)return;
@@ -204,23 +254,28 @@ internal sealed partial class Frame {
                 Action rename=files.Length==1&&!Desk.Special(file)?
                     (Action)(()=>LocalFiles.Rename(file,Desk.Renamed,Desk.AfterFile)):null;
                 Action organize=delegate{
-                    if(IsVisible&&!Desk.Closing&&visible.Any(p=>Desk.Eq(p,file)))MenuDismiss.Show(this,MenuFor(file));
+                    if(IsVisible&&!Desk.Closing&&visible.Any(p=>Desk.Eq(p,file)))MenuDismiss.Show(this,PositionedMenu(file,anchor));
                 };
-                if(Desk.ShowFileMenu(this,files,rename,organize))return;
+                System.Drawing.Point? screen=null;
+                if(anchor.HasValue){
+                    var p=PointToScreen(anchor.Value);
+                    screen=new System.Drawing.Point((int)Math.Round(p.X),(int)Math.Round(p.Y));
+                }
+                if(Desk.ShowFileMenu(this,files,rename,organize,screen))return;
             }
-            MenuDismiss.Show(this,MenuFor(file));
+            MenuDismiss.Show(this,PositionedMenu(file,anchor));
         });
     }
 }
 
 internal static partial class Desk {
-    internal static bool ShowFileMenu(Frame owner,string[] files,Action rename,Action organize){
+    internal static bool ShowFileMenu(Frame owner,string[] files,Action rename,Action organize,System.Drawing.Point? screen){
         bool shown;
         Action command=null;
         Busy=true;
         try{
             ResetInput();owner.PauseHover();
-            shown=NativeFileMenu.Show(owner,files,rename==null?null:(Action)(()=>command=rename),()=>command=organize);
+            shown=NativeFileMenu.Show(owner,files,rename==null?null:(Action)(()=>command=rename),()=>command=organize,screen);
         }finally{
             Busy=false;
             ResetInput();
