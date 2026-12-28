@@ -86,7 +86,7 @@ internal static class Dialogs {
         if(!testing)w.Loaded+=delegate{first.Focus();};
         return w;
     }
-    public static string Ask(string title,string initial){
+    public static string Ask(string title,string initial,int selectLength=-1){
         var w=Art.Dialog(title,430);
         var stack=new StackPanel();
         stack.Children.Add(Art.TitleBar(w,title,5));
@@ -98,7 +98,11 @@ internal static class Dialogs {
         ok.IsEnabled=!String.IsNullOrWhiteSpace(field.Text);
         stack.Children.Add(Footer(w,ok));
         w.Content=Art.Chrome(stack);
-        w.Loaded+=delegate{field.Focus();field.SelectAll();};
+        w.Loaded+=delegate{
+            field.Focus();
+            if(selectLength>0)field.Select(0,Math.Min(field.Text.Length,selectLength));
+            else field.SelectAll();
+        };
         return w.ShowDialog()==true?field.Text.Trim():null;
     }
     public static StackPanel Footer(Window w,Button primary){
@@ -303,7 +307,7 @@ internal sealed class Editor {
         sizes.IsEnabled=!list;extra.Children.Add(Dialogs.Row("图标大小",sizes));
         var check=new CheckBox{IsChecked=Desk.Data.Locked||locked,IsEnabled=!Desk.Data.Locked,VerticalAlignment=VerticalAlignment.Center};
         check.Click+=delegate{if(!Desk.Data.Locked)locked=check.IsChecked==true;};
-        extra.Children.Add(Dialogs.Row(Desk.Data.Locked?"已全局锁定":"锁定这个框的位置",check));
+        extra.Children.Add(Dialogs.Row(Desk.Data.Locked?"已全局锁定":"锁定这个框的位置和大小",check));
         submit=Art.Button(creating?"创建":"保存",Save,true);submit.MinWidth=88;submit.IsDefault=true;
         Action validate=()=>{
             bool ok=TitleAllowed();
@@ -341,7 +345,7 @@ internal sealed class Editor {
         if(creating||rename)box.SetTitle(field.Text);
         box.Glyph=glyph;box.Tint=tint;box.List=list;box.Size=size;
         box.Locked=locked;box.Alpha=alpha;box.Borderless=borderless;box.ClearPanel=clear;box.UseAccent=system;
-        if(!creating){Desk.Redraw(box);Desk.Changed();}
+        if(!creating){Desk.Redraw(box);Desk.Changed();Hub.GroupsChanged();}
         if(preview)window.Close();else window.DialogResult=true;
     }
 }

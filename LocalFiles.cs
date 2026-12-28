@@ -8,6 +8,13 @@ using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Threading;
+using Com=System.Runtime.InteropServices.ComTypes;
+
+internal enum FileAction {
+    Copy, Cut, CopyPath, Rename, Recycle, Properties, Locate,
+    Paste, PasteLink, NewFolder, NewText
+}
 
 // Physical file operations are separate from changes to virtual groups.
 internal static class LocalFiles
@@ -15,12 +22,51 @@ internal static class LocalFiles
     static readonly StringComparer Same = StringComparer.OrdinalIgnoreCase;
     const string DropEffect = "Preferred DropEffect";
 
-    static void Run(Action action)
+    static bool Run(Action action)
     {
-        try { action(); }
+        try { action(); return true; }
         catch (Exception ex) {
             Dialogs.Notice("文件操作",ex.GetBaseException().Message,null,true);
+            return false;
         }
+    }
+
+    // Copy/Cut are synchronous. Only remember a virtual cut if the clipboard
+    // write succeeded. Disk actions report their actual results after refresh.
+    internal static bool Execute(FileAction action, string[] selected, string directory, Action<string[]> created)
+    {
+        return Run(delegate {
+            switch (action) {
+                case FileAction.NewFolder:
+                case FileAction.NewText:
+                    NewItem(directory,action==FileAction.NewText?".txt":null,Desk.AfterFile,created);
+                    return;
+                case FileAction.Paste:
+                case FileAction.PasteLink:
+                    Paste(directory,action==FileAction.PasteLink,Desk.Renamed,Desk.AfterFile,created);
+                    return;
+            }
+            // Reject a mixed selection instead of silently deleting or cutting
+            // only its disk-backed subset.
+            Require(selected!=null && selected.Length>0 && selected.All(Desk.Local),
+                "请先选择本地文件或文件夹。此电脑和回收站不能执行此操作。");
+            var files=selected.Distinct(Same).ToArray();
+            switch (action) {
+                case FileAction.Copy: case FileAction.Cut:
+                    SetFiles(files,action==FileAction.Cut); return;
+                case FileAction.CopyPath:
+                    Clipboard.SetText(String.Join(Environment.NewLine,files)); return;
+                case FileAction.Recycle:
+                    Recycle(files,Desk.Renamed,Desk.AfterFile); return;
+            }
+            Require(files.Length==1,"请只选择一个文件或文件夹。");
+            switch (action) {
+                case FileAction.Rename: Rename(files[0],Desk.Renamed,Desk.AfterFile,created); break;
+                case FileAction.Properties: ShowProperties(files[0]); break;
+                case FileAction.Locate: SelectInExplorer(files[0]); break;
+                default: throw new ArgumentOutOfRangeException("action");
+            }
+        });
     }
 
     static MenuItem Add(ItemsControl menu, string caption, Action clicked)
@@ -156,9 +202,10 @@ internal static class LocalFiles
         if (!CreateDirectoryW(path, IntPtr.Zero)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
     }
 
-    static void NewItem(string directory, string ext, Action refresh)
+    static void NewItem(string directory, string ext, Action refresh, Action<string[]> created=null)
     {
-        string name = Dialogs.Ask(ext == null ? "新建文件夹" : "新建文档", Suggest(directory,ext == null ? "新建文件夹" : "新建文档",ext ?? ""));
+        string proposed = Suggest(directory,ext == null ? "新建文件夹" : "新建文档",ext ?? "");
+        string name = Dialogs.Ask(ext == null ? "新建文件夹" : "新建文档", proposed, proposed.Length-(ext??"").Length);
         if (String.IsNullOrWhiteSpace(name)) return;
         if (ext != null && !name.EndsWith(ext,StringComparison.OrdinalIgnoreCase)) name += ext;
         string path = NameIn(directory, name);
@@ -168,13 +215,19 @@ internal static class LocalFiles
         if (ext == null) MakeDirectory(path);
         else using (File.Open(path,FileMode.CreateNew,FileAccess.Write,FileShare.None)) {}
         refresh();
+        if (created!=null) created(new[]{path});
     }
 
-    internal static void Rename(string path, Action<string,string> renamed, Action refresh)
+    internal static void Rename(string path, Action<string,string> renamed, Action refresh, Action<string[]> created=null)
     {
         path = Source(path);
-        string name = Dialogs.Ask("重命名磁盘上的项目", Path.GetFileName(path));
+        var leaf=Path.GetFileName(path);
+        string ext=Directory.Exists(path) ? "" : Path.GetExtension(leaf);
+        int stem=leaf.Length-ext.Length;
+        string name = Dialogs.Ask("重命名磁盘上的项目", leaf, stem>0 ? stem : leaf.Length);
         if (String.IsNullOrWhiteSpace(name)) return;
+        if ((Same.Equals(ext,".lnk") || Same.Equals(ext,".url")) && !name.EndsWith(ext,StringComparison.OrdinalIgnoreCase))
+            name+=ext;
         string next = NameIn(Path.GetDirectoryName(path),name);
         if (next == path) return;
         if (!Same.Equals(path,next)) Unused(next);
@@ -184,6 +237,7 @@ internal static class LocalFiles
         Move(path,next);
         renamed(path,next);
         refresh();
+        if (created!=null) created(new[]{next});
     }
 
     [DllImport("kernel32.dll", EntryPoint="MoveFileExW", CharSet=CharSet.Unicode, SetLastError=true)]
@@ -205,14 +259,47 @@ internal static class LocalFiles
         Clipboard.SetDataObject(data, true);
     }
 
-    static void Paste(string directory, bool link, Action<string,string> renamed, Action refresh)
+    [DllImport("kernel32.dll")] static extern UIntPtr GlobalSize(IntPtr handle);
+    [DllImport("kernel32.dll")] static extern IntPtr GlobalLock(IntPtr handle);
+    [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr handle);
+    [DllImport("ole32.dll")] static extern void ReleaseStgMedium(ref Com.STGMEDIUM medium);
+
+    // Preferred DropEffect is a shell DWORD. Read that value directly, never
+    // deserialize an application-defined clipboard payload as a managed object.
+    static bool IsCut(IDataObject data)
     {
+        if (!data.GetDataPresent(DropEffect,false)) return false;
+        const string invalid="剪贴板中的文件操作信息无效，请重新复制或剪切。";
+        var native=data as Com.IDataObject;
+        Require(native!=null,invalid);
+        var format=new Com.FORMATETC {
+            cfFormat=unchecked((short)DataFormats.GetDataFormat(DropEffect).Id),
+            dwAspect=Com.DVASPECT.DVASPECT_CONTENT, lindex=-1, tymed=Com.TYMED.TYMED_HGLOBAL
+        };
+        Com.STGMEDIUM medium;
+        native.GetData(ref format,out medium);
+        try {
+            var handle=medium.unionmember;
+            Require(medium.tymed==Com.TYMED.TYMED_HGLOBAL && handle!=IntPtr.Zero && GlobalSize(handle).ToUInt64()>=4,invalid);
+            var p=GlobalLock(handle);
+            Require(p!=IntPtr.Zero,invalid);
+            try {
+                int effect=Marshal.ReadInt32(p);
+                // Explorer can advertise both COPY and LINK. Only an explicit
+                // MOVE may remove anything from the previous location.
+                Require(effect==2 || ((effect & 1)!=0 && (effect & ~7)==0),invalid);
+                return effect==2;
+            } finally { GlobalUnlock(handle); }
+        } finally { ReleaseStgMedium(ref medium); }
+    }
+
+    static void Paste(string directory, bool link, Action<string,string> renamed, Action refresh, Action<string[]> created=null)
+    {
+        Require(IsPlainDirectory(directory),"请选择有效的本地目标文件夹。");
         var data = Clipboard.GetDataObject();
-        var files = data == null ? null : data.GetData(DataFormats.FileDrop) as string[];
+        var files = data == null ? null : data.GetData(DataFormats.FileDrop,false) as string[];
         Require(files != null && files.Length > 0, "剪贴板里没有可粘贴的文件或文件夹。");
-        var effect = data.GetData(DropEffect) as MemoryStream;
-        bool cut = effect != null && effect.Length >= 4 && BitConverter.ToInt32(effect.ToArray(),0) == 2;
-        Transfer(files, directory, link ? Mode.Link : cut ? Mode.Move : Mode.Copy, null, renamed, refresh);
+        Transfer(files, directory, link ? Mode.Link : IsCut(data) ? Mode.Move : Mode.Copy, null, renamed, refresh, created);
     }
 
     public static void CopyInto(string[] paths, string directory, Action refresh)
@@ -249,7 +336,7 @@ internal static class LocalFiles
             string dest = Path.Combine(folder,leaf);
             if (kind == Mode.Move) {
                 Require(reserved.Add(dest), "所选项目中有同名文件，请分别移动。");
-                Unused(dest);
+                if (!Same.Equals(f,dest)) Unused(dest);
             } else {
                 string ext = kind != Mode.Link && Directory.Exists(f) ? "" : Path.GetExtension(leaf);
                 string stem = leaf.Substring(0,leaf.Length-ext.Length);
@@ -261,7 +348,7 @@ internal static class LocalFiles
         return targets.ToArray();
     }
 
-    static void Transfer(string[] files, string directory, Mode kind, string sub, Action<string,string> renamed, Action refresh)
+    static void Transfer(string[] files, string directory, Mode kind, string sub, Action<string,string> renamed, Action refresh, Action<string[]> created=null)
     {
         var from = (files ?? new string[0]).Select(Source).Distinct(Same).ToArray();
         if (from.Length == 0) return;
@@ -270,32 +357,46 @@ internal static class LocalFiles
         string folder = sub == null ? directory : NameIn(directory, sub);
         if (sub != null) Unused(folder);
         var targets = Targets(from,folder,kind);
+        // Pasting a cut file back into its current folder may still change its
+        // group. Keep it in the result and omit the physical move.
+        var indices=Enumerable.Range(0,from.Length).Where(i=>!Same.Equals(from[i],targets[i])).ToArray();
+        if (indices.Length==0) {
+            refresh();
+            if (created!=null) created(targets);
+            return;
+        }
         string title = kind == Mode.Link ? "创建快捷方式" : kind == Mode.Copy ? "复制文件" : "移动文件";
         string effect = kind == Mode.Move ? "会移动实际文件，原位置将不再保留这些项目。" :
             (kind == Mode.Copy ? "保留原文件。" : "仅新建指向原文件的快捷方式。") + "同名项目将自动编号。";
-        if (!Confirm(title, Preview(from) + "\n\n" + (sub == null ? "目标文件夹" : "新建目标文件夹") +
+        if (!Confirm(title, Preview(indices.Select(i=>from[i]).ToArray()) + "\n\n" + (sub == null ? "目标文件夹" : "新建目标文件夹") +
             "\n" + folder + "\n\n" + effect)) return;
-        if (kind == Mode.Copy) { CopyAsync(from,targets,refresh); return; }
+        if (kind == Mode.Copy) { CopyAsync(from,targets,refresh,created); return; }
         if (sub != null) MakeDirectory(folder);
         int completed = 0;
         try {
-            for (int i=0; i<from.Length; i++) {
+            foreach (int i in indices) {
                 if (kind == Mode.Link) Shortcut(from[i],targets[i]);
                 else { Move(from[i],targets[i]); renamed(from[i],targets[i]); }
                 completed++;
             }
         } catch (Exception ex) {
             throw new IOException("已处理 " + completed + " 项，其余操作中止。\n" + ex.GetBaseException().Message);
-        } finally { refresh(); }
+        } finally {
+            refresh();
+            if (created!=null && completed>0)
+                created(completed==indices.Length ? targets : indices.Take(completed).Select(i=>targets[i]).ToArray());
+        }
     }
 
     static int copying;
     public static bool Copying { get { return copying>0; } }
-    static async void CopyAsync(string[] from, string[] targets, Action refresh)
+    static async void CopyAsync(string[] from, string[] targets, Action refresh, Action<string[]> created)
     {
         int done = 0;
         copying++;
         var started=DateTime.UtcNow;
+        var dispatcher=Dispatcher.CurrentDispatcher;
+        string error=null;
         try {
             await Task.Run(delegate {
                 for (int i=0; i<from.Length; i++) {
@@ -303,11 +404,22 @@ internal static class LocalFiles
                     done++;
                 }
             });
-            if((DateTime.UtcNow-started).TotalSeconds>1.5)Desk.Notify("已复制 "+done+" 项。");
         } catch(Exception ex) {
-            Dialogs.Notice("复制中止","已完整复制 " + done + " 项。中断的文件夹可能只复制了一部分，请检查目标位置。\n" +
-                ex.GetBaseException().Message,null,true);
-        } finally { copying--;Run(refresh); }
+            error=ex.GetBaseException().Message;
+        }
+        Action finish=delegate {
+            copying--;
+            Run(delegate {
+                refresh();
+                if (created!=null && done>0) created(targets.Take(done).ToArray());
+            });
+            if(error!=null)
+                Dialogs.Notice("复制中止","已完整复制 " + done + " 项。中断的文件夹可能只复制了一部分，请检查目标位置。\n" +
+                    error,null,true);
+            else if((DateTime.UtcNow-started).TotalSeconds>1.5)Desk.Notify("已复制 "+done+" 项。");
+        };
+        if(dispatcher.CheckAccess())finish();
+        else dispatcher.BeginInvoke(finish);
     }
 
     static void CopyTree(string src, string dst)

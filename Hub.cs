@@ -315,7 +315,7 @@ internal sealed class Hub {
             counts[b]=Art.Put(line,Lab.Type(b.Loading?"…":b.Paths.Count.ToString("00"),14,Art.Ink,true),3);
             counts[b].ToolTip=b.Error.Length>0?b.Error:b.Paths.Count+" 项";
             Art.Put(line,Art.Flat(b.Fold?12:13,b.Fold?"展开":"收起",()=>Do(()=>{Desk.Snapshot();b.Fold=!b.Fold;Desk.Changed();Desk.Redraw(b);Desk.Reveal();}),Art.Muted,31),4);
-            var pin=Art.Put(line,Art.Flat(b.ActiveLock?42:43,Desk.Data.Locked?"已全局锁定":b.Locked?"解锁":"锁定位置",
+            var pin=Art.Put(line,Art.Flat(b.ActiveLock?42:43,Desk.Data.Locked?"已全局锁定":b.Locked?"解锁位置和大小":"锁定位置和大小",
                 ()=>Do(()=>{Desk.Snapshot();b.Locked=!b.Locked;Desk.Changed();Desk.Redraw(b);}),b.ActiveLock?Art.Mint:Art.Muted,31),5);
             pin.IsEnabled=!Desk.Data.Locked;
             Art.Put(line,Art.Flat(36,"外观设置",()=>Do(()=>Editor.Show(b)),Art.Muted,31),6);
@@ -434,7 +434,9 @@ internal sealed class Hub {
             Desk.SetRendering(v);Desk.Changed();
         }),"减少常驻内存。若连续缩放不流畅，可关闭并使用系统默认渲染"));
         var experience=Section("整理框");
-        experience.Children.Add(Dialogs.Row("锁定所有位置",Switch(data.Locked,v=>{data.Locked=v;refresh();}),"仍可拖动整理框和监控的右下角调整大小"));
+        var layoutLock=Switch(data.Locked,v=>{Desk.Snapshot();data.Locked=v;refresh();});
+        System.Windows.Automation.AutomationProperties.SetName(layoutLock,"锁定所有整理框和组件");
+        experience.Children.Add(Dialogs.Row("锁定所有整理框和组件",layoutLock,"固定位置和大小，仍可展开、收起和拖放图标"));
         experience.Children.Add(Dialogs.Row("靠近其他框时吸附",Switch(data.Snap,v=>{data.Snap=v;Desk.Changed();})));
         experience.Children.Add(Dialogs.Row("悬停展开，移开后收起",Switch(data.Hover,v=>{data.Hover=v;refresh();})));
         experience.Children.Add(Dialogs.Row("在标题栏显示搜索按钮",Switch(data.SearchButton,v=>{data.SearchButton=v;refresh();}),"只在当前整理框中搜索，按 Esc 退出"));

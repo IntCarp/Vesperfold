@@ -156,6 +156,44 @@ internal static class MeterPanelCheck {
             }
         }finally{Desk.Data.Dbl=dbl;Desk.Data.DblScope=scope;}
     }
+    static void LayoutLock(){
+        bool previous=Desk.Data.Locked;
+        try{
+            Desk.Data.Locked=false;
+            var live=new MonitorOptions{Enabled=true,Positioned=true,X=45,Y=78,CustomHeight=181};
+            using(var p=new Panel(0,0,live,true)){
+                var toggle=(CheckBox)p.Find("锁定布局");
+                var note=p.Field<TextBlock>("passNote");
+                var reset=p.Find("恢复自动位置");
+                var width=p.Field<Slider>("widthSlider");
+                Check(toggle.IsEnabled&&toggle.IsChecked==false&&reset.IsEnabled,"initial widget layout is unlocked");
+                Desk.Data.Locked=true;MeterPanel.SyncLock();Pump(p.W);
+                Check(!toggle.IsEnabled&&toggle.IsChecked==true&&!reset.IsEnabled&&width.IsEnabled&&
+                    note.Text.Contains("全局锁定")&&!note.Text.Contains("拖动")&&!p.D.Locked,
+                    "live global lock updates the open panel without setting an individual lock");
+                Desk.Data.Locked=false;MeterPanel.SyncLock();Pump(p.W);
+                Check(toggle.IsEnabled&&toggle.IsChecked==false&&reset.IsEnabled,"global unlock restores the individual state");
+                live.Locked=true;MeterPanel.Open();Pump(p.W);
+                Check(toggle.IsEnabled&&toggle.IsChecked==true&&p.D.Locked&&!reset.IsEnabled&&
+                    !note.Text.Contains("拖动"),"reopened draft reflects a new individual lock");
+                p.Click("锁定布局");
+                Desk.Data.Locked=true;MeterPanel.SyncLock();Pump(p.W);
+                Desk.Data.Locked=false;MeterPanel.SyncLock();Pump(p.W);
+                Check(toggle.IsChecked==false&&reset.IsEnabled&&!p.D.Locked&&live.Locked,
+                    "global lock round trip preserves a pending individual unlock");
+                p.Click("保存设置");
+                Check(!Desk.Data.Monitor.Locked,"explicit unlock saved after external changes");
+            }
+            using(var p=new Panel(0,0,Desk.Data.Monitor,true)){
+                p.Click("锁定布局");
+                p.Click("收起并暂停采集");
+                p.Field<Slider>("widthSlider").Value=517;Pump(p.W);p.Click("保存设置");
+                var saved=Desk.Data.Monitor;
+                Check(saved.Locked&&saved.Fold&&saved.Width==517&&saved.CustomHeight==181&&saved.Positioned&&
+                    saved.X==45&&saved.Y==78&&Desk.PanelIsolated,"locked widget accepts explicit fold and width edits without moving");
+            }
+        }finally{Desk.Data.Locked=previous;}
+    }
     static void ResizedPreview(){
         var options=new MonitorOptions{Enabled=true,Width=699,CustomHeight=104,Compact=false,Mask=511,Drives="CF"};
         using(var p=new Panel(0,0,options,true)){
@@ -379,14 +417,15 @@ internal static class MeterPanelCheck {
             Check(Shows(view,"106.5")&&Shows(view,"95.3")&&Shows(view,"78.4")&&Shows(view,"EC 热区")&&
                 view.TranslatePoint(new Point(0,view.ActualHeight),w).Y<=w.ActualHeight+1,"all three temperatures fit at minimum width");
             Overflow(w,m);
+            m.Locked=true;
             foreach(string name in new[]{"收起并暂停采集","展开并恢复采集","关闭监控并停止采集"}){
                 commands.Apply(Desk.Data.Monitor);
                 var choice=commands.Menu().Items.OfType<MenuItem>().Single(c=>(string)c.Header==name);
                 choice.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent,choice));
                 var next=Desk.Data.Monitor;
                 bool shown=name=="展开并恢复采集";
-                Check((Desk.LiveMask(next,true,true)!=0)==shown&&next.Enabled==(name!="关闭监控并停止采集")&&Desk.PanelIsolated,
-                    "widget context command "+name);
+                Check((Desk.LiveMask(next,true,true)!=0)==shown&&next.Enabled==(name!="关闭监控并停止采集")&&next.Locked&&Desk.PanelIsolated,
+                    "locked widget context command "+name);
                 if(next.Enabled){w.Apply(next);Pump(w);}
             }
             Check(!commands.IsVisible&&commands.Hwnd==IntPtr.Zero,"command owner never acquired a native window");
@@ -411,7 +450,7 @@ internal static class MeterPanelCheck {
         using(var g=System.Drawing.Graphics.FromHwnd(IntPtr.Zero))Desk.Scale=g.DpiX/96.0;
         Desk.Data=new Layout();Desk.Normalize();Desk.SetRendering(true);
         try{
-            Selections();EcSelections();Modeless();ResizedPreview();
+            Selections();EcSelections();Modeless();ResizedPreview();LayoutLock();
             SmallPanel(760,490);SmallPanel(680,480);
             Art.SetDay(true);SmallPanel(386,460);Widget();Tray();DiskOnly();
             Check(Desk.PanelIsolated&&Desk.MeterSamples.Count==0&&!Hub.Visible,"no live worker or tray remained");

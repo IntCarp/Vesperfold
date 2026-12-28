@@ -11,7 +11,7 @@ using LinePath=System.Windows.Shapes.Path;
 [assembly:AssemblyProduct("Vesperfold")]
 [assembly:AssemblyDescription("Vesperfold · 本地桌面整理")]
 [assembly:AssemblyVersion("3.4.1.0")]
-[assembly:AssemblyFileVersion("3.4.1.4")]
+[assembly:AssemblyFileVersion("3.4.1.5")]
 
 internal static class Brand {
     public const string Name="Vesperfold";

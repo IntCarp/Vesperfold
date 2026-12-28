@@ -316,8 +316,9 @@ internal static partial class Desk {
         if(Testing||Closing)return;
         var options=Data.Monitor;options.Normalize();SyncAccent();
         if(options.Enabled&&!options.Positioned&&(options.Locked||Data.Locked)){
-            options.Pin(meter!=null?meter.Position:MeterPlacement.Resolve(options));Changed();
+            options.Pin(meter!=null?meter.LockAnchor:MeterPlacement.Resolve(options));Changed();
         }
+        MeterPanel.SyncLock();
         if(!options.Enabled||Hidden){
             if(meter!=null){
                 if(!options.Enabled){meter.Close();meter=null;}

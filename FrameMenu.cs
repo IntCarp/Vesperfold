@@ -40,8 +40,11 @@ internal sealed partial class Frame {
                 ViewCommands(menu);
                 Art.Rule(menu);
                 Cmd(menu,Folded?"展开整理框":transient?"固定展开":"收起整理框",Toggle,Folded?12:13);
-                var locked=Cmd(menu,Desk.Data.Locked?"已全局锁定":Model.Locked?"解锁位置":"锁定位置",
-                    ()=>Change(()=>Model.Locked=!Model.Locked),19,Model.ActiveLock);
+                var locked=Cmd(menu,Desk.Data.Locked?"已全局锁定":Model.Locked?"解锁位置和大小":"锁定位置和大小",
+                    delegate{
+                        if(Desk.Data.Locked)return;
+                        Desk.Snapshot();Model.Locked=!Model.Locked;Build();Desk.Changed();Hub.GroupsChanged();
+                    },19,Model.ActiveLock);
                 locked.IsEnabled=!Desk.Data.Locked;
                 if(Model.Map)Cmd(menu,"打开映射目录",()=>Desk.Open(Model.Source),3).ToolTip=Model.Source;
                 ManageCommands(Cmd(menu,"管理整理框",null,14));
@@ -111,12 +114,12 @@ internal sealed partial class Frame {
         if(visible.Count>1||Loose)Art.Rule(menu);
         if(visible.Count>1){
             SelectAllCommand(menu);
-            if(selected.Count>0)Cmd(menu,"取消选择",()=>{selected.Clear();PaintSelection();},16);
+            if(selected.Count>0)Cmd(menu,"取消选择",ClearFiles,16);
         }
     }
 
     void SelectAllCommand(ItemsControl menu){
-        Cmd(menu,"全选当前列表",()=>{selected.Clear();selected.UnionWith(visible);PaintSelection();},18);
+        Cmd(menu,"全选当前列表",SelectAllFiles,18);
     }
 
     void LooseSort(ItemsControl menu){

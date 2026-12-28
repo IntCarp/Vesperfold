@@ -47,6 +47,9 @@ internal static class InteractionCheck {
         mi.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent,mi));Pump(window);
     }
     static int VisibleCount(Frame w){return Elements<Border>(w).Count(b=>b.Tag is string);}
+    static bool ResizeVisible(Frame frame){
+        return Elements<Border>(frame).Any(b=>AutomationProperties.GetName(b)=="调整整理框大小"&&b.IsVisible&&b.IsHitTestVisible);
+    }
     static void CheckFrameMenu(Frame frame){
         var menu=frame.MenuFor(null);
         menu.Measure(new Size(360,750));menu.Arrange(new Rect(menu.DesiredSize));menu.UpdateLayout();
@@ -378,8 +381,8 @@ internal static class InteractionCheck {
         Menu(f,"排序与分组/修改时间");Test(box.Sort==3&&box.Desc,"date sort descending");
         Menu(f,"排序与分组/按时间分组");Test(box.Dates,"date grouping");
         Menu(f,"排序与分组/自由排列");Test(box.Sort==0&&!box.Dates,"free order");
-        Menu(f,"锁定位置");Test(box.ActiveLock,"lock");
-        Menu(f,"解锁位置");Test(!box.ActiveLock,"unlock");
+        Menu(f,"锁定位置和大小");Test(box.ActiveLock&&!ResizeVisible(f),"local lock removes the resize handle");
+        Menu(f,"解锁位置和大小");Test(!box.ActiveLock&&ResizeVisible(f),"unlock restores the resize handle");
         Press(f,Tool(f,"收起"));Test(box.Fold&&f.ActualHeight<40,"collapse header");
         Press(f,Tool(f,"展开"));Test(!box.Fold&&VisibleCount(f)==96,"expand again");
         var flags=BindingFlags.NonPublic|BindingFlags.Instance;
@@ -428,6 +431,17 @@ internal static class InteractionCheck {
         Press(hub,Tool(hub,"偏好设置"));Test(Elements<TextBlock>(hub).Any(t=>t.Text=="视觉偏好"),"settings tab");
         Test(Elements<TextBlock>(hub).Any(t=>t.Text=="边框跟随 Windows 强调色")&&
             Elements<TextBlock>(hub).Any(t=>t.Text==SystemAccent.Current),"system accent and color swatch are visible");
+        Preview(f);
+        foreach(bool on in new[]{true,false}){
+            var layoutLock=Elements<CheckBox>(hub).Single(c=>AutomationProperties.GetName(c)=="锁定所有整理框和组件");
+            layoutLock.IsChecked=on;layoutLock.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent,layoutLock));
+            Pump(hub);Pump(f);
+            Test(Desk.Data.Locked==on&&box.ActiveLock==on&&locked.ActiveLock&&!box.Locked&&locked.Locked&&ResizeVisible(f)!=on,
+                "global lock refreshes the live handle and preserves individual lock choices");
+            if(on)Test(f.MenuFor(null).Items.OfType<MenuItem>().Any(i=>i.Header as string=="已全局锁定"&&!i.IsEnabled),
+                "a global lock cannot be bypassed from a frame menu");
+        }
+        f.Hide();
         GestureControls(hub);
         ThemeChanges(hub,f);
         Press(hub,Tool(hub,"我的桌面"));

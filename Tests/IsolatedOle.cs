@@ -461,6 +461,17 @@ internal static partial class Desk {
         Pixel corner=ScreenPixel(frame,new Point(frame.Width-1,frame.Height-1));
         CheckDrop(WaitHit(()=>IsolatedOle.WindowFromPoint(corner)==frame.Hwnd)&&!DesktopActions.EmptyForGesture(corner),
             "a transparent borderless resize corner remains a native hit and cannot hide the desktop");
+        foreach(bool global in new[]{false,true}){
+            frame.Model.Locked=!global;Data.Locked=global;
+            Refresh();ShowScene(area);
+            CheckDrop(WaitHit(()=>IsolatedOle.WindowFromPoint(corner)==SceneHost.View),
+                "locked clear corner passes through to the desktop without a resize target");
+            frame.CheckLockedStart();
+            frame.Model.Locked=Data.Locked=false;
+            Refresh();ShowScene(area);
+            CheckDrop(WaitHit(()=>IsolatedOle.WindowFromPoint(corner)==frame.Hwnd),
+                "unlock immediately restores the physical resize corner");
+        }
         var blank=new Pixel(area.Left+area.Width/2,area.Top+area.Height/2);
         CheckDrop(IsolatedOle.WindowFromPoint(blank)==SceneHost.View&&DesktopActions.EmptyForGesture(blank),
             "the real empty desktop path recognizes the isolated DefView");
@@ -731,6 +742,14 @@ internal static partial class Desk {
 }
 
 internal sealed partial class Frame {
+    internal void CheckLockedStart(){
+        if(!IsolatedOle.Own(Hwnd)||!Locked)throw new InvalidOperationException();
+        var e=new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left){
+            RoutedEvent=MouseLeftButtonDownEvent};
+        grip.RaiseEvent(e);
+        IsolatedOle.Check(!tracking&&!resizing&&!IsMouseCaptured&&!Desk.Busy&&!ForceCursor&&!Desk.HasUndo,
+            "even a queued left press cannot start resizing a locked window");
+    }
     bool searchEvent;
     bool IsolatedQueryAllowed {
         get{

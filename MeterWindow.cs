@@ -25,12 +25,17 @@ internal sealed class MeterWindow : Window {
     Button fold;
     MonitorOptions settings;
     bool dragging,moved,resizing;
+    Point? lockedTap;
+    bool LayoutLocked {get{return Desk.Data.Locked||settings.Locked;}}
     System.Drawing.Point from;
     Bounds origin,work,pending;
     DispatcherTimer redraw,rescue;
     double natural;
     public IntPtr Hwnd {get{return new WindowInteropHelper(this).Handle;}}
     public Bounds Position {get{return new Bounds(Desk.PX(Left),Desk.PX(Top),Desk.PX(Width),Desk.PX(Height));}}
+    // Locking an automatically placed widget must pin the original location,
+    // even if a drag has already previewed another location on the screen.
+    internal Bounds LockAnchor {get{return dragging?origin:Position;}}
     public MeterWindow(bool test){
         preview=test;
         Title="VesperfoldMonitor";WindowStyle=WindowStyle.None;AllowsTransparency=true;
@@ -49,6 +54,7 @@ internal sealed class MeterWindow : Window {
         if(preview)return;
         SourceInitialized+=delegate{NativeLayer.Prepare(this);UpdateInput();};
         header.MouseLeftButtonDown+=(s,e)=>Start(e,false);
+        header.MouseLeave+=delegate{lockedTap=null;};
         grip.MouseLeftButtonDown+=(s,e)=>Start(e,true);
         MouseMove+=Track;MouseLeftButtonUp+=Finish;
         MouseRightButtonUp+=(s,e)=>{if(!dragging){ShowMenu();e.Handled=true;}};
@@ -95,13 +101,18 @@ internal sealed class MeterWindow : Window {
         e.Handled=true;
     }
     void ApplyBounds(MonitorOptions m,Bounds r){
+        // A settings update supersedes any uncommitted mouse preview.
+        lockedTap=null;
+        if(dragging)StopDrag();
         settings=m;
         Left=preview?-16000:Desk.Dip(r.X);Top=preview?-16000:Desk.Dip(r.Y);
         Width=Desk.Dip(r.Width);Height=Desk.Dip(r.Height);
-        grip.Visibility=m.Fold||m.ClickThrough?Visibility.Collapsed:Visibility.Visible;
+        bool canResize=!LayoutLocked&&!m.Fold&&!m.ClickThrough;
+        grip.IsEnabled=grip.IsHitTestVisible=canResize;
+        grip.Visibility=canResize?Visibility.Visible:Visibility.Collapsed;
         header.Height=m.Fold?29:m.Compact?24:33;
         header.Margin=new Thickness(11,2,7,0);
-        header.Cursor=Desk.Data.Locked||m.Locked?Cursors.Hand:Cursors.SizeAll;
+        header.Cursor=LayoutLocked?Cursors.Hand:Cursors.SizeAll;
         interval.Text=m.Fold?"已暂停":m.Period+" S";
         fold.Content=Art.Icon(m.Fold?12:13,Art.Ink,15);
         fold.ToolTip=m.Fold?"展开并恢复采集":"收起并暂停采集";
@@ -111,7 +122,8 @@ internal sealed class MeterWindow : Window {
     void LayoutBody(MonitorOptions m,int pixels,bool refresh){
         if(refresh)natural=m.NaturalHeight;
         bool clipped=!m.Fold&&pixels<Desk.PX(natural);
-        header.ToolTip=m.Fold?"点击展开并恢复采集":clipped?"滚轮查看更多指标，右键管理":"点击收起，拖动标题移动，右键管理";
+        header.ToolTip=m.Fold?"点击展开并恢复采集":clipped?"滚轮查看更多指标，右键管理":
+            LayoutLocked?"已锁定位置和大小，点击收起，右键管理":"点击收起，拖动标题移动，右键管理";
         if(m.Fold||clipped!=(overflow!=null))RemoveBody();
         if(!m.Fold){
             if(view==null){
@@ -144,29 +156,51 @@ internal sealed class MeterWindow : Window {
         if(view!=null&&settings!=null&&!settings.Fold)view.Render(Desk.MeterSamples,settings.Mask,settings.Compact,settings.Drives);
     }
     void Toggle(){if(!preview)Desk.Guard(()=>Desk.ModifyMonitor(v=>v.Fold=!v.Fold));}
+    bool CanDrag(bool resize){
+        return !Desk.Closing&&Object.ReferenceEquals(settings,Desk.Data.Monitor)&&!settings.ClickThrough&&
+            !LayoutLocked&&(!resize||!settings.Fold);
+    }
     void Start(MouseButtonEventArgs e,bool resize){
+        lockedTap=null;
         if(dragging||Desk.Busy||Desk.Closing||settings.ClickThrough||(resize&&settings.Fold))return;
+        if(LayoutLocked){
+            // A deliberate header click can still fold the widget. Do not
+            // capture the mouse or start a desktop drag while locked.
+            if(!resize){lockedTap=e.GetPosition(header);e.Handled=true;}
+            return;
+        }
+        if(!CanDrag(resize))return;
         var start=Position;
         var area=Forms.Screen.FromRectangle(start).WorkingArea;
         var pointer=Forms.Cursor.Position;
         if(!CaptureMouse())return;
         BeginDrag(resize,pointer,start,area);e.Handled=true;
+        if(!dragging){ReleaseMouseCapture();return;}
         if(rescue==null){
             rescue=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(250)};
-            rescue.Tick+=delegate{if(!IsMouseCaptured||Mouse.LeftButton!=MouseButtonState.Pressed)EndDrag(false);};
+            rescue.Tick+=delegate{if(!CanDrag(resizing)||!IsMouseCaptured||Mouse.LeftButton!=MouseButtonState.Pressed)EndDrag(false);};
         }
         rescue.Start();
     }
     void BeginDrag(bool resize,System.Drawing.Point pointer,Bounds start,Bounds area){
+        if(dragging||Desk.Busy||!CanDrag(resize))return;
         resizing=resize;from=pointer;origin=pending=start;work=area;
         moved=false;dragging=Desk.Busy=true;
     }
+    bool StillTap(MouseEventArgs e){
+        if(!lockedTap.HasValue)return false;
+        var delta=e.GetPosition(header)-lockedTap.Value;
+        return Math.Abs(delta.X)+Math.Abs(delta.Y)<3;
+    }
     void Track(object s,MouseEventArgs e){
+        if(lockedTap.HasValue&&(e.LeftButton!=MouseButtonState.Pressed||!StillTap(e)))lockedTap=null;
         if(!dragging)return;
         if(e.LeftButton!=MouseButtonState.Pressed){EndDrag(false);return;}
         Follow(Forms.Cursor.Position);
     }
     void Follow(System.Drawing.Point pt){
+        if(!dragging)return;
+        if(!CanDrag(resizing)){EndDrag(false);return;}
         int dx=pt.X-from.X,dy=pt.Y-from.Y;
         if(!moved&&Math.Abs(dx)+Math.Abs(dy)<(resizing?1:Desk.PX(3)))return;
         moved=true;
@@ -174,15 +208,18 @@ internal sealed class MeterWindow : Window {
             pending=MeterPlacement.Resize(work,origin,dx,dy,settings);
             if(redraw==null){
                 redraw=new DispatcherTimer(DispatcherPriority.Render){Interval=TimeSpan.FromMilliseconds(16)};
-                redraw.Tick+=delegate{redraw.Stop();if(dragging&&resizing)FlushSize();};
+                redraw.Tick+=delegate{
+                    redraw.Stop();
+                    if(!dragging||!resizing)return;
+                    if(CanDrag(true))FlushSize();else EndDrag(false);
+                };
             }
             if(!redraw.IsEnabled)redraw.Start();
             return;
         }
-        if(Desk.Data.Locked||settings.Locked)return;
-        var a=Forms.Screen.FromPoint(pt).WorkingArea;
-        var b=MeterPlacement.Fit(a,origin.X+dx,origin.Y+dy,Desk.PX(Width),Desk.PX(Height));
-        Left=Desk.Dip(b.X);Top=Desk.Dip(b.Y);
+        var a=preview?work:Forms.Screen.FromPoint(pt).WorkingArea;
+        pending=MeterPlacement.Fit(a,origin.X+dx,origin.Y+dy,Desk.PX(Width),Desk.PX(Height));
+        if(!preview){Left=Desk.Dip(pending.X);Top=Desk.Dip(pending.Y);}
     }
     void FlushSize(){
         if(Desk.PX(Width)!=pending.Width)Width=Desk.Dip(pending.Width);
@@ -191,18 +228,35 @@ internal sealed class MeterWindow : Window {
         LayoutBody(settings,pending.Height,false);
     }
     void Finish(object s,MouseButtonEventArgs e){
+        if(lockedTap.HasValue){
+            bool click=StillTap(e)&&LayoutLocked&&header.IsMouseOver&&!Desk.Busy&&!Desk.Closing;
+            lockedTap=null;e.Handled=true;
+            if(click)Toggle();
+            return;
+        }
         if(!dragging)return;
         e.Handled=true;
-        if(resizing)Follow(Forms.Cursor.Position);
+        Follow(Forms.Cursor.Position);
         EndDrag(true);
     }
-    void EndDrag(bool click){
-        if(!dragging)return;
+    void StopDrag(){
         if(redraw!=null)redraw.Stop();
         if(rescue!=null)rescue.Stop();
         dragging=Desk.Busy=false;
         if(IsMouseCaptured)ReleaseMouseCapture();
-        if(Desk.Closing||!IsVisible||!Object.ReferenceEquals(settings,Desk.Data.Monitor))return;
+    }
+    void EndDrag(bool click){
+        lockedTap=null;
+        if(!dragging)return;
+        StopDrag();
+        if(Desk.Closing||!IsVisible)return;
+        if(!CanDrag(resizing)){
+            // A lock change can precede ApplyBounds or the queued render.
+            // Discard both the last rendered preview and any pending delta.
+            if(Object.ReferenceEquals(settings,Desk.Data.Monitor))ApplyBounds(settings,origin);
+            else Apply(Desk.Data.Monitor);
+            return;
+        }
         if(resizing){
             if(!moved||settings.Fold||settings.ClickThrough)return;
             FlushSize();
@@ -218,8 +272,7 @@ internal sealed class MeterWindow : Window {
             return;
         }
         if(!moved){if(click)Toggle();return;}
-        if(Desk.Data.Locked||settings.Locked)return;
-        var r=Position;
+        var r=preview?pending:Position;
         if(r.X==origin.X&&r.Y==origin.Y)return;
         Desk.Guard(()=>Desk.ModifyMonitor(m=>m.Pin(r)));
     }
@@ -234,7 +287,7 @@ internal sealed class MeterWindow : Window {
         Art.Command(menu,"全透明背景",()=>Desk.ModifyMonitor(v=>v.ClearPanel=!v.ClearPanel),-1,m.ClearPanel);
         Art.Command(menu,"边框跟随 Windows 强调色",()=>Desk.ModifyMonitor(v=>v.UseAccent=!v.UseAccent),-1,m.UseAccent);
         Art.Rule(menu);
-        Art.Command(menu,"锁定位置",()=>Desk.ModifyMonitor(v=>v.Locked=!v.Locked),-1,m.Locked||Desk.Data.Locked).IsEnabled=!Desk.Data.Locked;
+        Art.Command(menu,"锁定位置和大小",()=>{if(!Desk.Data.Locked)Desk.ModifyMonitor(v=>v.Locked=!v.Locked);},-1,LayoutLocked).IsEnabled=!Desk.Data.Locked;
         Art.Command(menu,"恢复自动位置",()=>Desk.ModifyMonitor(v=>v.Positioned=false),29).IsEnabled=m.Positioned&&!Desk.Data.Locked&&!m.Locked;
         Art.Command(menu,"恢复自动尺寸",()=>Desk.ModifyMonitor(v=>v.ResetSize()),29).IsEnabled=
             m.Width!=MonitorOptions.DefaultWidth||m.CustomHeight!=0;

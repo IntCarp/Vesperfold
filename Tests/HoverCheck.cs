@@ -48,6 +48,10 @@ internal static class HoverCheck {
     }
 }
 
+internal static partial class Desk {
+    internal static int HoverHistory {get{return undo.Count;}}
+}
+
 internal sealed partial class Frame {
     static void CheckHover(bool value,string label){HoverCheck.Check(value,label);}
     Point TitlePoint(){return title.TranslatePoint(new Point(title.ActualWidth/2,title.ActualHeight/2),this);}
@@ -273,24 +277,49 @@ internal sealed partial class Frame {
         Model.H=Desk.PX(254);Model.W=Desk.PX(287);
         int x=Model.X,y=Model.Y;
         Model.ClearPanel=1;Model.Borderless=1;
+        bool lightweight=Desk.Data.Lightweight;
         foreach(bool global in new[]{false,true}){
             Model.Locked=!global;Desk.Data.Locked=global;
             Model.Fold=bottom;transient=bottom;Build();
-            CheckHover(Locked&&grip.Visibility==Visibility.Visible&&grip.Width>=22&&grip.Height>=22&&
-                grip.Background!=null&&grip.Opacity>0,"position lock keeps a visible corner on a clear borderless frame");
+            int w=Model.W,h=Model.H;
+            int history=Desk.HoverHistory;
+            CheckHover(Locked&&grip.Visibility==Visibility.Collapsed&&!grip.IsHitTestVisible,
+                "local or global lock removes the clear borderless resize corner");
             left0=Desk.Dip(x);top0=Desk.Dip(y)-(bottom?Height-FoldHeight:0);
             width0=Width;height0=Height;initial=new Point(50,60);
-            moved=false;resizing=true;
             int dw=Desk.PX(23),dh=-Desk.PX(21);
-            TrackPoint(new System.Drawing.Point(50+dw,60+dh));
-            SaveBounds();
+            var target=new System.Drawing.Point(50+dw,60+dh);
+            moved=false;resizing=true;
+            TrackPoint(target);RequestSize(width0+23,height0-21);ApplySize();SaveBounds();
+            CheckHover(Model.X==x&&Model.Y==y&&Model.W==w&&Model.H==h&&Model.Fold==bottom&&
+                Width==width0&&Height==height0&&!resizing&&(resizeTimer==null||!resizeTimer.IsEnabled)&&Desk.HoverHistory==history,
+                "locked movement and final size flush preserve dimensions and history");
+            moved=false;resizing=false;var pos=new Point(Left,Top);
+            TrackPoint(target);SaveBounds();
+            CheckHover(Left==pos.X&&Top==pos.Y&&Model.X==x&&Model.Y==y&&Desk.HoverHistory==history,
+                "locked title drag preserves position and does not create undo");
+            Desk.Data.Locked=Model.Locked=false;Build();moved=false;
+            CheckHover(grip.Visibility==Visibility.Visible&&grip.IsHitTestVisible&&grip.Width>=22&&grip.Height>=22&&
+                grip.Background!=null&&grip.Opacity>0,"unlock restores the visible corner on a clear borderless frame");
+            Desk.Data.Lightweight=global;
+            tracking=resizing=Desk.Busy=true;Cursor=Cursors.SizeNWSE;ForceCursor=true;
+            TrackPoint(target);
+            CheckHover(global?resizeTimer!=null&&resizeTimer.IsEnabled:Width!=width0,
+                "unlocked resize previews immediately or queues a render tick");
+            Model.Locked=!global;Desk.Data.Locked=global;Build();ApplySize();
+            CheckHover(!tracking&&!Desk.Busy&&!resizing&&!ForceCursor&&Cursor!=Cursors.SizeNWSE&&
+                (resizeTimer==null||!resizeTimer.IsEnabled)&&Width==width0&&Height==height0&&
+                Model.W==w&&Model.H==h&&Model.X==x&&Model.Y==y&&Desk.HoverHistory==history,
+                "locking mid-resize cancels capture, pending work and unsaved preview");
+            Desk.Data.Locked=Model.Locked=false;Build();moved=false;resizing=true;
+            TrackPoint(target);SaveBounds();
             CheckHover(Model.X==x&&Model.Y==y&&Model.Fold==bottom&&
-                Model.W==Desk.PX(width0)+dw&&Model.H==Desk.PX(height0)+dh&&
+                Model.W==Desk.PX(width0)+dw&&Model.H==Desk.PX(height0)+dh&&Desk.HoverHistory==history+1&&
                 !resizing&&(resizeTimer==null||!resizeTimer.IsEnabled),
-                "corner drag persists both dimensions and keeps the locked title anchor and fold state");
+                "unlocked corner drag persists both dimensions once and keeps the title anchor and fold state");
             moved=false;
         }
-        Desk.Data.Locked=Model.Locked=false;
+        Desk.Data.Lightweight=lightweight;
     }
     internal void HoverMoveChecks(bool bottom){
         // Detached, never shown. Feed coordinates directly into the same

@@ -20,6 +20,7 @@ internal sealed partial class Frame:Window {
     internal bool BodyVisible {get{return !Folded;}}
     bool Folded {get{return !Loose&&Model.Fold&&!transient&&!FrameSearching;}}
     bool Locked {get{return !Loose&&Model.ActiveLock;}}
+    bool CanResize {get{return !Loose&&!Locked&&!Folded&&!dropPreview;}}
     bool ListMode {get{return !Loose&&Model.List;}}
     bool ClearPanel {get{return !Loose&&Model.NoFill;}}
     bool Borderless {get{return !Loose&&Model.NoEdge;}}
@@ -158,7 +159,7 @@ internal sealed partial class Frame:Window {
             grip.Child=new System.Windows.Shapes.Path{Data=Geometry.Parse("M1,12 L12,1 M6,12 L12,6 M11,12 L12,11"),
                 Stroke=Tone(168,true),StrokeThickness=1.35,StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,
                 VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Center};
-            grip.MouseLeftButtonDown+=(s,e)=>{if(!Folded)Start(e,true);e.Handled=true;};
+            grip.MouseLeftButtonDown+=(s,e)=>{Start(e,true);e.Handled=true;};
             root.Children.Add(grip);grip.Opacity=.48;
         }
         PreviewMouseWheel+=(s,e)=>{
@@ -258,7 +259,7 @@ internal sealed partial class Frame:Window {
         dropHighlight=false;header.Background=ClearPanel?Tone(1):Brushes.Transparent;
         header.Effect=ClearPanel?darkEdge:null;
         header.Height=Folded?32:Bar-3;header.Margin=Folded?new Thickness(10,3,10,1):new Thickness(9,3,9,0);
-        title.Text=Model.Caption;title.ToolTip=Model.Map?Model.Source:Model.Caption+"  ·  "+Model.Mode+(Model.ActiveLock?"  ·  位置已锁定":"");
+        title.Text=Model.Caption;title.ToolTip=Model.Map?Model.Source:Model.Caption+"  ·  "+Model.Mode+(Model.ActiveLock?"  ·  位置和大小已锁定":"");
         emblem.Content=Art.Icon(Model.Glyph,Accent,18);
         counter.Background=ClearPanel?Brushes.Transparent:Art.Tint(Accent,38);badge.Foreground=Art.Solid(Accent);
         counter.CornerRadius=new CornerRadius(Desk.Data.SimpleFrames?6:2);
@@ -268,7 +269,8 @@ internal sealed partial class Frame:Window {
         chevron.Content=Art.Icon(Folded?12:13,LabelColor,15);chevron.ToolTip=Folded?"展开":transient?"固定展开":"收起";
         divider.Margin=new Thickness(14,Bar-1,14,0);
         divider.Visibility=Folded||Borderless?Visibility.Collapsed:Visibility.Visible;
-        grip.Visibility=Folded?Visibility.Collapsed:Visibility.Visible;
+        grip.IsHitTestVisible=CanResize;
+        grip.Visibility=CanResize?Visibility.Visible:Visibility.Collapsed;
         grip.BeginAnimation(OpacityProperty,null);grip.Opacity=IsMouseOver?.95:.48;
         grip.Background=Tone(5);
         Responsive();
@@ -349,6 +351,9 @@ internal sealed partial class Frame:Window {
         pager.Children.Add(prev);pager.Children.Add(label);pager.Children.Add(next);
     }
     public void Build(){
+        // A lock can be switched from the hub during capture. Discard the
+        // preview and let Fit restore the saved bounds, including hover mode.
+        if(Locked&&tracking&&(resizing||moved)){moved=false;AbortTracking();}
         if(!Loose){PrepareHoverBuild();PrepareFrameSearch();}
         if(!Loose&&!Desk.Testing){
             if(Model.Recent)Activity.Tick();
@@ -396,22 +401,11 @@ internal sealed partial class Frame:Window {
         var file=b.Tag as string;if(file==null)return;
         bool marked=selected.Contains(file);
         b.Background=marked?Art.Tint(Accent,70):b.IsMouseOver?Tone(LightGlass?18:34,!LightGlass):ClearPanel?Brushes.Transparent:Tone(1);
-        b.BorderBrush=marked?Art.Tint(Accent,175):b.IsMouseOver&&!Borderless?Tone(45,!LightGlass):Brushes.Transparent;
+        b.BorderBrush=showFocus&&Desk.Eq(file,fileCursor)?Art.Solid(Accent):
+            marked?Art.Tint(Accent,175):b.IsMouseOver&&!Borderless?Tone(45,!LightGlass):Brushes.Transparent;
     }
     void PaintSelection(){foreach(var t in tiles.Children.OfType<Border>())PaintTile(t);}
-    string[] Selection(string p){return visible.Where(x=>selected.Contains(x)||Desk.Eq(p,x)).ToArray();}
-    void Select(string p,ModifierKeys mods){
-        if((mods&ModifierKeys.Shift)!=0&&anchor!=null&&visible.Contains(anchor)){
-            int a=visible.IndexOf(anchor),z=visible.IndexOf(p);
-            if((mods&ModifierKeys.Control)==0)selected.Clear();
-            if(z>=0)foreach(var file in visible.Skip(Math.Min(a,z)).Take(Math.Abs(z-a)+1))selected.Add(file);
-        }else{
-            if((mods&ModifierKeys.Control)!=0){if(!selected.Remove(p))selected.Add(p);}
-            else{selected.Clear();selected.Add(p);}
-            anchor=p;
-        }
-        PaintSelection();
-    }
+    // FileSelection shares selection across the separate desktop columns.
     Border Tile(string p){
         bool list=ListMode;
         var tile=new Border{Tag=p,CornerRadius=new CornerRadius(list?7:10),BorderThickness=new Thickness(Desk.Dip(1)),
@@ -455,6 +449,7 @@ internal sealed partial class Frame:Window {
         var press=new TilePress();
         tile.MouseLeftButtonDown+=(sender,e)=>{
             e.Handled=true;
+            if(!MenuDismiss.DismissedBy(e))FocusFiles();
             if(press.Down(this,p,e.GetPosition(this),Keyboard.Modifiers,e.ClickCount,e.Timestamp,MenuDismiss.DismissedBy(e))&&
                 !tile.CaptureMouse())press.Cancel();
         };
@@ -463,7 +458,7 @@ internal sealed partial class Frame:Window {
             bool open=press.Up(this,p,e.GetPosition(this),Keyboard.Modifiers,
                 tile.IsMouseCaptured&&new Rect(tile.RenderSize).Contains(e.GetPosition(tile)));
             if(tile.IsMouseCaptured)tile.ReleaseMouseCapture();
-            if(open){selected.Clear();PaintSelection();Desk.Open(p);}
+            if(open){ClearFiles();Desk.Open(p);}
         };
         tile.LostMouseCapture+=delegate{press.Cancel();};
         tile.MouseMove+=(sender,e)=>{
@@ -471,7 +466,7 @@ internal sealed partial class Frame:Window {
                 tile.ReleaseMouseCapture();
                 var files=Selection(p);
                 try{Desk.Guard(()=>Desk.Drag(tile,files,Model,Placed));}
-                finally{selected.Clear();PaintSelection();}
+                finally{ClearFiles();}
             }
         };
         tile.MouseRightButtonUp+=(sender,e)=>{e.Handled=true;if(!selected.Contains(p))Select(p,ModifierKeys.None);ShowMenu(p);};
@@ -479,6 +474,7 @@ internal sealed partial class Frame:Window {
     }
     void AbortTracking(){
         if(rescue!=null)rescue.Stop();
+        if(resizeTimer!=null)resizeTimer.Stop();
         tracking=Desk.Busy=false;CancelGesture();
         ReleaseSizingCursor();
         if(IsMouseCaptured)ReleaseMouseCapture();
@@ -489,7 +485,7 @@ internal sealed partial class Frame:Window {
         ClearValue(ForceCursorProperty);ClearValue(CursorProperty);
     }
     void Start(MouseButtonEventArgs e,bool resize){
-        if(resize&&(Loose||Folded||dropPreview))return;
+        if(tracking||(resize&&!CanResize))return;
         var pt=System.Windows.Forms.Cursor.Position;
         initial=new Point(pt.X,pt.Y);left0=Left;top0=Top;width0=Width;height0=Height;
         moved=false;resizing=resize;
@@ -521,12 +517,13 @@ internal sealed partial class Frame:Window {
     }
     void ApplySize(){
         if(resizeTimer!=null)resizeTimer.Stop();
-        if(!resizing||!moved)return;
+        if(!resizing||!moved||!CanResize)return;
         if(Math.Abs(Width-desiredWidth)<.001&&Math.Abs(Height-desiredHeight)<.001)return;
         Width=desiredWidth;Height=desiredHeight;
         Responsive();LayoutItems();LayoutHover();ScheduleImages();
     }
     void RequestSize(double width,double height){
+        if(!CanResize)return;
         desiredWidth=width;desiredHeight=height;
         if(!Desk.Data.Lightweight){ApplySize();return;}
         // Merge bursts of raw pointer movement. A final synchronous flush in
@@ -544,9 +541,9 @@ internal sealed partial class Frame:Window {
     void TrackPoint(System.Drawing.Point pt){
         double dx=(pt.X-initial.X)/Desk.Scale,dy=(pt.Y-initial.Y)/Desk.Scale;
         if(Math.Abs(dx)+Math.Abs(dy)<3&&!moved)return;
-        if(!moved&&(!Locked||resizing))Desk.Snapshot();
         if(!moved)CancelGesture();
-        moved=true;if(Locked&&!resizing)return;
+        moved=true;
+        if(Locked)return;
         if(resizing){
             var a=System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point(Desk.PX(left0),Desk.PX(top0))).WorkingArea;
             RequestSize(Math.Min(Math.Max(1,Desk.Dip(a.Right)-left0),Math.Max(146,width0+dx)),
@@ -576,8 +573,19 @@ internal sealed partial class Frame:Window {
     }
     void SaveBounds(){
         bool sized=resizing;
-        if(resizing){ApplySize();resizing=false;}
-        if(Loose||(Locked&&!sized))return;
+        if(Loose||Locked||(sized&&!CanResize)){
+            if(resizeTimer!=null)resizeTimer.Stop();
+            resizing=false;
+            if(!Loose&&moved&&(Left!=left0||Top!=top0||Width!=width0||Height!=height0))Build();
+            return;
+        }
+        if(sized){
+            ApplySize();resizing=false;
+            if(Desk.PX(Width)==Desk.PX(width0)&&Desk.PX(Height)==Desk.PX(height0))return;
+        }
+        // Only the preview changes during capture. Snapshot the model once,
+        // on commit, so locking during a drag never adds a phantom undo.
+        if(moved){Desk.Snapshot();Hub.GroupsChanged();}
         if(SaveHoverBounds(sized)){Desk.ReflowDesktop();return;}
         if(sized){
             Model.W=Desk.PX(Width);Model.H=Desk.PX(Height);
