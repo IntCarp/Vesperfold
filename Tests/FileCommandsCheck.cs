@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -30,9 +30,10 @@ internal static class Dialogs {
     internal static int Selection;
     internal static string Next,Initial,Message,Title;
     internal static bool Accept=true;
-    internal static Action Before;
+    internal static Action Before,BeforeName;
     internal static string Ask(string title,string initial,int selectLength=-1){
         Initial=initial;Selection=selectLength;
+        var action=BeforeName;BeforeName=null;if(action!=null)action();
         return Next;
     }
     internal static bool Notice(string title,string message,string action=null,bool disk=false){
@@ -43,7 +44,7 @@ internal static class Dialogs {
     }
 }
 
-internal static class Desk {
+internal static partial class Desk {
     internal static string Root;
     internal static int UI,Refresh;
     internal static string Old,New;
@@ -93,6 +94,32 @@ internal static class FileCommandsCheck {
         data.SetData(DataFormats.FileDrop,files);
         if(effect.HasValue)data.SetData("Preferred DropEffect",new MemoryStream(BitConverter.GetBytes(effect.Value)));
         Clipboard.Data=data;
+    }
+    static void CheckNestedSelection(string parent){
+        // Stress the path lookup alone. No disk or clipboard entries for this batch.
+        var batch=Enumerable.Range(0,20000).Select(i=>Path.Combine(dest,"item-"+i)).ToArray();
+        Check(!LocalFiles.HasNestedSelection(batch),"large sibling batches never match partial file names");
+        batch[0]=Path.Combine(dest,"ITEM-19999","middle","leaf.txt");
+        Check(LocalFiles.HasNestedSelection(batch),"case-insensitive ancestry finds a parent at the end of a large batch");
+
+        string deep=Directory.CreateDirectory(Path.Combine(parent,"middle")).FullName;
+        string near=Directory.CreateDirectory(parent+"0").FullName;
+        string child=Path.Combine(deep,"child.txt"),sibling=Path.Combine(near,"sibling.txt");
+        File.WriteAllText(child,"child");File.WriteAllText(sibling,"sibling");
+        string target=Directory.CreateDirectory(Path.Combine(Desk.Root,"batch")).FullName;
+        Dialogs.Accept=false;
+        try{
+            SetPayload(new[]{child,parent},2);
+            Check(!Execute(FileAction.Paste,target)&&Dialogs.Message.Contains("内部项目")&&File.Exists(child),
+                "a grandchild before its parent is rejected before move confirmation");
+            Check(!Execute(FileAction.Recycle,null,child,parent)&&Dialogs.Message.Contains("内部项目")&&File.Exists(child),
+                "a grandchild before its parent is rejected before recycle confirmation");
+            SetPayload(new[]{parent,sibling},2);
+            Check(Execute(FileAction.Paste,target)&&Dialogs.Title=="移动文件"&&File.Exists(sibling)&&File.Exists(child),
+                "a similar folder prefix allows move confirmation without moving the fixture");
+            Check(Execute(FileAction.Recycle,null,parent,sibling)&&Dialogs.Title=="移到回收站"&&File.Exists(sibling)&&File.Exists(child),
+                "a similar folder prefix allows recycle confirmation without deleting the fixture");
+        }finally{Dialogs.Accept=true;}
     }
     static void Run(){
         Desk.UI=Thread.CurrentThread.ManagedThreadId;
@@ -200,12 +227,24 @@ internal static class FileCommandsCheck {
             "late-arriving destination is not overwritten after confirmation");
         Execute(FileAction.Copy,null,dir2);
         Check(!Execute(FileAction.Paste,dir2)&&result==null,"a folder cannot be copied into itself");
+        string live=Path.Combine(folder,"source-before-move.txt");
+        string backup=live+".saved";
+        File.WriteAllText(live,"selected");
+        SetPayload(new[]{live},2);
+        Dialogs.Before=delegate{File.Move(live,backup);File.WriteAllText(live,"replacement");};
+        Check(!Execute(FileAction.Paste,dir2)&&File.Exists(live)&&File.ReadAllText(live)=="replacement"&&
+            File.ReadAllText(backup)=="selected"&&!File.Exists(Path.Combine(dir2,Path.GetFileName(live))),
+            "confirmation cannot move a replacement at the same path");
+        Execute(FileAction.Copy,null,dir2);
         Check(Execute(FileAction.Paste,folder)&&Created(Path.Combine(folder,"docs.2"))&&
             File.Exists(Path.Combine(folder,"docs.2","note.txt")),"folder copy commits the resulting tree");
         Execute(FileAction.Cut,null,dir2,note);
-        Check(!Execute(FileAction.Paste,folder)&&File.Exists(note),"nested moves cannot remove parent before child");
+        Check(!Execute(FileAction.Paste,folder)&&Dialogs.Message.Contains("内部项目")&&File.Exists(note),
+            "nested moves cannot remove parent before child");
         Execute(FileAction.Recycle,null,dir2,note);
-        Check(Dialogs.Title=="文件操作"&&File.Exists(note),"nested recycle selection is refused");
+        Check(Dialogs.Title=="文件操作"&&Dialogs.Message.Contains("内部项目")&&File.Exists(note),
+            "nested recycle selection is refused");
+        CheckNestedSelection(dir2);
         Execute(FileAction.Recycle,null,note);
         Check(Dialogs.Title=="移到回收站"&&Dialogs.Message.Contains(note)&&File.Exists(note)&&result==null,
             "delete displays the actual target and the fixture always cancels it");
@@ -218,6 +257,11 @@ internal static class FileCommandsCheck {
         string link=Path.Combine(dest,"note.txt - 快捷方式.lnk");
         Check(Execute(FileAction.PasteLink,dest)&&Created(link)&&File.Exists(note)&&File.Exists(link),
             "paste shortcut never moves a cut source");
+        string taken=Path.Combine(dest,"note.txt - 快捷方式 (2).lnk");
+        int count=Directory.GetFiles(dest).Length;
+        Dialogs.Before=()=>File.WriteAllText(taken,"claimed by another app");
+        Check(!Execute(FileAction.PasteLink,dest)&&File.ReadAllText(taken)=="claimed by another app"&&
+            Directory.GetFiles(dest).Length==count+1,"shortcut conflict leaves no random .lnk file");
         Dialogs.Next="别名";
         string newLink=Path.Combine(dest,"别名.lnk");
         Check(Execute(FileAction.Rename,null,link)&&Created(newLink)&&File.Exists(newLink)&&File.Exists(note),
@@ -225,6 +269,20 @@ internal static class FileCommandsCheck {
         Execute(FileAction.Recycle,null,newLink);
         Check(Dialogs.Title=="移到回收站"&&Dialogs.Message.Contains(newLink)&&File.Exists(newLink)&&File.Exists(note),
             "shortcut recycle confirmation addresses only the link and is cancelled");
+        string renameRace=Path.Combine(folder,"draft.txt");
+        File.WriteAllText(renameRace,"before");
+        Dialogs.Next="named.txt";
+        Dialogs.BeforeName=delegate{File.Move(renameRace,renameRace+".saved");File.WriteAllText(renameRace,"new");};
+        Check(!Execute(FileAction.Rename,null,renameRace)&&File.ReadAllText(renameRace)=="new"&&
+            !File.Exists(Path.Combine(folder,"named.txt")),"dialog rename refuses a same-named replacement");
+        var commands=new System.Windows.Controls.ContextMenu();
+        LocalFiles.Append(commands,new[]{renameRace},folder,Desk.Renamed,Desk.AfterFile);
+        var group=commands.Items.OfType<System.Windows.Controls.MenuItem>().Single(item=>(string)item.Header=="整理至新文件夹…");
+        Dialogs.Next="CreatedGroup";
+        Dialogs.BeforeName=delegate{File.Move(renameRace,renameRace+".kept");File.WriteAllText(renameRace,"newer");};
+        group.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.MenuItem.ClickEvent,group));
+        Check(File.ReadAllText(renameRace)=="newer"&&!Directory.Exists(Path.Combine(folder,"CreatedGroup")),
+            "grouping refuses a replacement made while typing the folder name");
         Check(!LocalFiles.Copying,"all asynchronous copies have finished");
     }
     [STAThread] public static int Main(){

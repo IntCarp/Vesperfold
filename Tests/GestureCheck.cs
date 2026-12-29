@@ -8,6 +8,7 @@ using System.Windows.Interop;
 using System.Windows.Controls;
 using System.Windows.Input;
 using MousePoint=DesktopActions.Point;
+using SelectionStep=DesktopActions.BlankResult;
 
 // Compile beside the application but enter only via GestureCheck. No desktop
 // takeover, synthetic OS input, shell writes, hotkeys or personal layout reads.
@@ -150,6 +151,55 @@ internal static class GestureCheck {
         raw.Add(3,100);raw.Pair.Clear();
         Check(!raw.Add(3,120)&&raw.Add(3,160),"reset discards the old click and accepts a fresh pair");
     }
+    static void RawSelection(){
+        var drag=new DesktopActions.BlankDrag();
+        var initial=new IntPtr(8);var shell=new IntPtr(9);var other=new IntPtr(11);
+        var a=new MousePoint(-1250,340);var b=new MousePoint(-1130,280);
+        drag.Press(a,100,5,5,initial,false);
+        Check(drag.Sample(115,initial,false,b,true)==SelectionStep.Wait&&drag.Dragging,
+            "coalesced pointer motion survives the old foreground during activation");
+        Check(drag.Sample(131,IntPtr.Zero,false,b,true)==SelectionStep.Paint,
+            "a transient missing foreground still paints the band without taking focus");
+        Check(drag.Sample(146,shell,true,b,true)==SelectionStep.Wait&&drag.CanScroll,
+            "holding still never repaints the same rectangle");
+        drag.Release(b,150);
+        Check(!drag.CanScroll&&drag.Sample(151,IntPtr.Zero,false,a,false)==SelectionStep.Wait&&
+            drag.Sample(175,shell,true,a,false)==SelectionStep.Commit&&drag.End.X==b.X,
+            "release waits out a foreground transition and keeps its recorded endpoint");
+        drag.Clear();
+        Check(!drag.Held&&!drag.Dragging&&drag.Sample(176,shell,true,b,false)==SelectionStep.Cancel,
+            "late completion cannot rearm a cleared selection");
+        drag.Press(a,200,5,5,shell,true);
+        Check(drag.Sample(216,shell,true,b,true)==SelectionStep.Paint&&
+            drag.Sample(233,other,false,b,true)==SelectionStep.Cancel,
+            "switching from Explorer to another app cancels a drag");
+        drag.Press(a,300,5,5,initial,false);
+        Check(drag.Sample(320,other,false,b,true)==SelectionStep.Cancel,
+            "switching away from the initial app during activation cancels immediately");
+        drag.Press(a,400,5,5,initial,false);
+        Check(drag.Sample(601,initial,false,b,true)==SelectionStep.Cancel,
+            "an unchanged unrelated foreground cannot keep a drag alive");
+        drag.Press(a,800,5,5,shell,true);
+        drag.Release(a,801);
+        Check(drag.Sample(802,shell,true,b,false)==SelectionStep.Click&&!drag.Dragging,
+            "motion after the release cannot turn a blank click into a drag");
+        drag.Press(a,900,5,5,shell,true);
+        drag.Move(b);drag.Move(a);drag.Release(a,935);
+        Check(drag.Sample(936,shell,true,a,false)==SelectionStep.Commit,
+            "an out-and-back drag cannot become a blank click");
+        drag.Press(a,1000,5,5,shell,true);
+        Check(drag.Sample(1016,shell,true,b,true)==SelectionStep.Paint&&
+            drag.Sample(1032,shell,true,b,false)==SelectionStep.Wait&&!drag.CanScroll&&
+            drag.Sample(1113,shell,true,b,false)==SelectionStep.Cancel,
+            "missing button-up times out and releases the temporary layer");
+        drag.Press(a,Int32.MaxValue-8,5,5,IntPtr.Zero,false);
+        drag.Release(a,Int32.MaxValue-2);
+        Check(drag.Sample(Int32.MinValue+12,IntPtr.Zero,false,a,false)==SelectionStep.Wait&&
+            drag.Sample(Int32.MinValue+183,IntPtr.Zero,false,a,false)==SelectionStep.Cancel,
+            "an unverified release across tick wrap can never acquire focus");
+        Check(drag.Sample(Int32.MinValue+189,shell,true,a,false)==SelectionStep.Cancel,
+            "the shell returning after a stale release cannot activate the file view");
+    }
     [STAThread] public static int Main(){
         var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
         Desk.Testing=true;
@@ -157,7 +207,7 @@ internal static class GestureCheck {
         Desk.Dirs=new[]{Path.Combine(Desk.Home,"Desk"),Path.Combine(Desk.Home,"Common")};
         using(var g=System.Drawing.Graphics.FromHwnd(IntPtr.Zero))Desk.Scale=g.DpiX/96.0;
         try{
-            ClickPairs();RawPairs();Desk.TestGestures();
+            ClickPairs();RawPairs();RawSelection();Desk.TestGestures();
             Check(!Directory.Exists(Desk.Home),"no layout or profile files created");
             Console.WriteLine("COMPLETE "+Count);return 0;
         }catch(Exception ex){Console.Error.WriteLine("FAIL "+ex);return 1;}
@@ -339,46 +389,125 @@ internal sealed partial class Frame {
         var press=new TilePress();
         const ModifierKeys none=ModifierKeys.None;
         selected.Clear();lastFile=null;
-        CheckClick(press.Down(this,first,down,none,1,100,false)&&!press.Up(this,first,down,none,true)&&lastFile==first,
+        CheckClick(press.Down(this,first,down,none,1,100,false)&&press.Up(this,first,down,none,true)==TileAction.None&&lastFile==first,
             "single release primes only the selected file");
         CheckClick(press.Down(this,first,down,none,2,120,false)&&press.Held&&lastFile==null&&selected.Contains(first),
             "second file press stays available for dragging");
         CheckClick(!press.StartDrag(edge)&&press.StartDrag(away)&&!press.StartDrag(away)&&!press.Held,
             "drag starts once strictly past six DIP");
-        CheckClick(!press.Up(this,first,down,none,true)&&lastFile==null,
+        CheckClick(press.Up(this,first,down,none,true)==TileAction.None&&lastFile==null,
             "second press dragged out and back cannot launch or prime a file");
         press.Down(this,first,down,none,1,200,false);press.Up(this,first,down,none,true);
         press.Down(this,first,down,none,2,220,false);
-        CheckClick(press.Up(this,first,down,none,true)&&!press.Up(this,first,down,none,true)&&lastFile==null,
+        CheckClick(press.Up(this,first,down,none,true)==TileAction.Open&&press.Up(this,first,down,none,true)==TileAction.None&&lastFile==null,
             "ordinary double click opens once on second release");
         press.Down(this,first,down,none,1,300,true);
-        CheckClick(!press.Up(this,first,down,none,true)&&lastFile==null,"click dismissing menu cannot prime a file");
+        CheckClick(press.Up(this,first,down,none,true)==TileAction.None&&lastFile==null,"click dismissing menu cannot prime a file");
         press.Down(this,first,down,none,2,320,false);
-        CheckClick(!press.Up(this,first,down,none,true),"next click after dismissing menu cannot launch a file");
+        CheckClick(press.Up(this,first,down,none,true)==TileAction.None,"next click after dismissing menu cannot launch a file");
         press.Down(this,first,down,none,2,340,true);
-        CheckClick(!press.Up(this,first,down,none,true)&&lastFile==null,"dismissal cannot finish an older file pair");
+        CheckClick(press.Up(this,first,down,none,true)==TileAction.None&&lastFile==null,"dismissal cannot finish an older file pair");
         press.Down(this,first,down,none,1,400,false);press.Up(this,first,down,none,true);
         press.Down(this,first,down,none,2,420,false);press.Cancel();
-        CheckClick(!press.Held&&!press.Up(this,first,down,none,true)&&lastFile==null,"capture loss cancels opening");
+        CheckClick(!press.Held&&press.Up(this,first,down,none,true)==TileAction.None&&lastFile==null,"capture loss cancels opening");
         press.Down(this,first,down,none,1,500,false);
-        CheckClick(!press.Up(this,first,down,none,false)&&lastFile==null,"release beyond tile ignored");
+        CheckClick(press.Up(this,first,down,none,false)==TileAction.None&&lastFile==null,"release beyond tile ignored");
         press.Down(this,first,down,none,1,600,false);
-        CheckClick(!press.Up(this,first,away,none,true)&&lastFile==null,"coalesced motion cannot count as a click");
+        CheckClick(press.Up(this,first,away,none,true)==TileAction.None&&lastFile==null,"coalesced motion cannot count as a click");
         press.Down(this,first,down,none,1,700,false);
-        CheckClick(!press.Up(this,first,down,ModifierKeys.Shift,true)&&lastFile==null,"modifier before release cancels pairing");
+        CheckClick(press.Up(this,first,down,ModifierKeys.Shift,true)==TileAction.None&&lastFile==null,"modifier before release cancels pairing");
         press.Down(this,other,down,ModifierKeys.Control,1,800,false);
-        CheckClick(!press.Up(this,other,down,none,true)&&selected.Count==2&&lastFile==null,
+        CheckClick(press.Up(this,other,down,none,true)==TileAction.None&&selected.Count==2&&lastFile==null,
             "Ctrl selection survives early modifier release without priming a file");
         CheckClick(press.Down(this,first,down,ModifierKeys.Alt,1,900,false)&&press.StartDrag(away)&&
             Selection(first).SequenceEqual(new[]{first,other}),"Alt held before dragging keeps all selected files in order");
         press.Down(this,first,down,none,1,1000,false);
         CheckClick(press.StartDrag(away)&&selected.Count==2,"plain drag also preserves multi-selection");
         press.Down(this,first,down,none,1,1100,false);
-        CheckClick(!press.Up(this,first,down,none,true)&&selected.SetEquals(new[]{first}),
+        CheckClick(press.Up(this,first,down,none,true)==TileAction.None&&selected.SetEquals(new[]{first}),
             "simple click still collapses a multi-selection on release");
         press.Down(this,other,down,ModifierKeys.Alt,1,1200,false);
         CheckClick(press.StartDrag(away)&&selected.SetEquals(new[]{other}),"Alt drag on unselected file targets that file");
+        CheckCtrlTilePress(first,other,down,away);
+        CheckAltTilePress(first,other,down,away);
         selected.Clear();lastFile=null;
+    }
+    void CheckCtrlTilePress(string first,string other,Point down,Point away){
+        const ModifierKeys ctrl=ModifierKeys.Control,range=ModifierKeys.Control|ModifierKeys.Shift;
+        const TileAction idle=TileAction.None;
+        var press=new TilePress();
+        Select(first,ModifierKeys.None);
+        CheckClick(press.Down(this,first,down,ctrl,1,1300,false)&&selected.SetEquals(new[]{first})&&
+            press.StartDrag(away)&&selected.SetEquals(new[]{first}),
+            "Ctrl drag can start on the only selected item");
+        CheckClick(press.Down(this,other,down,ctrl,1,1350,false)&&selected.SetEquals(new[]{first,other})&&
+            press.Up(this,other,down,ctrl,true)==idle&&selected.SetEquals(new[]{first,other}),
+            "Ctrl click on an unselected item adds it exactly once");
+        CheckClick(press.Down(this,first,down,ctrl,1,1400,false)&&press.StartDrag(away)&&
+            Selection(first).SequenceEqual(new[]{first,other})&&press.Up(this,first,down,ctrl,true)==idle&&selected.Count==2,
+            "Ctrl drag on a selected item keeps the entire source even after returning");
+        press.Down(this,first,down,ctrl,1,1450,false);press.Cancel();
+        CheckClick(press.Up(this,first,down,ctrl,true)==idle&&selected.Count==2,
+            "capture loss discards the deferred Ctrl toggle");
+        press.Down(this,first,down,ctrl,1,1500,false);
+        CheckClick(press.Up(this,first,down,ctrl,false)==idle&&selected.Count==2,
+            "Ctrl release outside the tile keeps selection");
+        press.Down(this,first,down,ctrl,1,1550,false);
+        CheckClick(press.Up(this,first,away,ctrl,true)==idle&&selected.Count==2,
+            "coalesced Ctrl drag never removes the selected item");
+        CheckClick(press.Down(this,first,down,ctrl,1,1600,false)&&selected.Count==2&&
+            press.Up(this,first,down,ctrl,true)==idle&&press.Up(this,first,down,ctrl,true)==idle&&
+            selected.SetEquals(new[]{other})&&lastFile==null,
+            "a clean Ctrl click toggles off only on release and never primes double-click");
+        press.Down(this,other,down,ctrl,1,1650,false);
+        CheckClick(press.Up(this,other,down,ModifierKeys.None,true)==idle&&!selected.Any(),
+            "releasing Ctrl first still completes the original click");
+        string third=visible[2];
+        Select(first,ModifierKeys.None);Select(third,ctrl);
+        CheckClick(press.Down(this,first,down,range,1,1700,false)&&press.StartDrag(away)&&
+            Selection(first).SequenceEqual(new[]{first,third}),"Ctrl Shift drag retains the original sparse selection");
+        CheckClick(press.Down(this,first,down,range,1,1750,false)&&selected.Count==2&&
+            press.Up(this,first,down,range,true)==idle&&selected.SetEquals(new[]{first,other,third}),
+            "Ctrl Shift click still extends the range from its original anchor");
+    }
+    // Only inspect the tile decision. Never launch the item or its property sheet.
+    void CheckAltTilePress(string file,string other,Point down,Point away){
+        const ModifierKeys alt=ModifierKeys.Alt,plain=ModifierKeys.None;
+        const TileAction idle=TileAction.None;
+        var press=new TilePress();
+        int time=2000;
+        Func<string,ModifierKeys,int,TileAction> click=(path,mods,count)=>{
+            press.Down(this,path,down,mods,count,time+=15,false);
+            return press.Up(this,path,down,mods,true);
+        };
+        Select(file,plain);Select(other,ModifierKeys.Control);
+        CheckClick(click(file,alt,1)==idle&&click(file,alt,2)==TileAction.Properties&&
+            press.Up(this,file,down,alt,true)==idle&&lastFile==null&&selected.SetEquals(new[]{file,other}),
+            "Alt double click requests properties once and preserves multi-selection");
+        foreach(string path in new[]{System.IO.Path.Combine(Desk.Home,"Folder"),System.IO.Path.Combine(Desk.Home,"App.lnk")}){
+            CheckClick(click(path,alt,1)==idle&&!CanRenameLabel(path,alt,1)&&click(path,alt,2)==TileAction.Properties&&
+                selected.SetEquals(new[]{path})&&CanRenameLabel(path,plain,1),
+                "Alt properties keeps selection and leaves slow label rename for a plain click on "+System.IO.Path.GetFileName(path));
+        }
+        CheckClick(click(Desk.Bin,alt,1)==idle&&click(Desk.Bin,alt,2)==idle&&lastFile==null,
+            "a shell icon cannot invoke local file properties");
+        CheckClick(click(file,alt,1)==idle&&click(file,plain,2)==idle&&
+            click(file,plain,1)==idle&&click(file,alt,2)==idle,
+            "switching between Alt and plain clicks never opens a file or its properties");
+        CheckClick(click(file,alt,1)==idle&&click(other,alt,2)==idle,
+            "two different Alt-clicked files are not a pair");
+        click(file,alt,1);press.Down(this,file,down,alt,2,time+=15,false);
+        CheckClick(press.StartDrag(away)&&press.Up(this,file,down,alt,true)==idle&&lastFile==null,
+            "a second Alt press can drag out and back without opening properties");
+        click(file,alt,1);press.Down(this,file,down,alt,2,time+=15,false);
+        CheckClick(press.Up(this,file,down,plain,true)==idle&&lastFile==null,
+            "releasing Alt before the second mouse up cancels properties");
+        click(file,alt,1);press.Down(this,file,down,alt,2,time+=15,true);
+        CheckClick(press.Up(this,file,down,alt,true)==idle&&lastFile==null,
+            "a menu dismissal cannot finish an Alt click pair");
+        CheckClick(click(file,alt|ModifierKeys.Shift,1)==idle&&click(file,alt|ModifierKeys.Shift,2)==idle&&
+            click(file,alt|ModifierKeys.Control,1)==idle&&click(file,alt|ModifierKeys.Control,2)==idle&&!Desk.Hidden,
+            "selection modifiers never request properties or hide icons");
     }
     internal void CheckFrameClicks(){
         DisplayForTest();
@@ -469,6 +598,7 @@ internal sealed partial class Frame {
             "clear-filter action is not a blank");
         Model.Filter="";Model.ClearPanel=0;Model.Items.Clear();
         for(int n=0;n<130;n++)Model.Items.Add(System.IO.Path.Combine(Desk.Home,"item"+n+".txt"));
+        Model.Items.AddRange(new[]{System.IO.Path.Combine(Desk.Home,"Folder"),System.IO.Path.Combine(Desk.Home,"App.lnk"),Desk.Bin});
         Build();GestureCheck.Flush();UpdateLayout();
         CheckClick(pager.IsVisible&&GestureZone(At(pager,this))==Zone.Control&&
             handle.IsVisible&&GestureZone(At(handle,this))==Zone.Control,"page navigation and scrollbar are excluded");

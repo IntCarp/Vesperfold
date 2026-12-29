@@ -59,6 +59,10 @@ internal static class NativeLayer
         IntPtr hwnd=GetForegroundWindow();
         return hwnd!=None&&(hwnd==lastHost||hwnd==lastShell||hwnd==GetShellWindow());
     }
+    internal static bool DesktopOrAppHasFocus(){
+        IntPtr hwnd=GetForegroundWindow();
+        return hwnd!=None&&(hwnd==lastHost||hwnd==lastShell||hwnd==GetShellWindow()||ProcessOf(hwnd)==Pid);
+    }
     static void ForegroundChanged(IntPtr hook,uint type,IntPtr hwnd,int obj,int child,uint thread,uint time){
         if(!observing||hook!=foregroundHook||type!=EVENT_SYSTEM_FOREGROUND)return;
         bool desktop=hwnd!=None&&(hwnd==lastHost||hwnd==lastShell||hwnd==GetShellWindow());

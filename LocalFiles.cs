@@ -13,7 +13,7 @@ using Com=System.Runtime.InteropServices.ComTypes;
 
 internal enum FileAction {
     Copy, Cut, CopyPath, Rename, Recycle, Properties, Locate,
-    Paste, PasteLink, NewFolder, NewText
+    Paste, PasteLink, NewFolder, NewText, NewMarkdown
 }
 
 // Physical file operations are separate from changes to virtual groups.
@@ -21,6 +21,10 @@ internal static class LocalFiles
 {
     static readonly StringComparer Same = StringComparer.OrdinalIgnoreCase;
     const string DropEffect = "Preferred DropEffect";
+    internal const string LayoutCut = "Vesperfold.LayoutCut.v1";
+    [DllImport("user32.dll")]
+    static extern bool IsClipboardFormatAvailable(uint format);
+    internal static bool HasFileDrop(){return IsClipboardFormatAvailable(15);} // CF_HDROP
 
     static bool Run(Action action)
     {
@@ -33,17 +37,20 @@ internal static class LocalFiles
 
     // Copy/Cut are synchronous. Only remember a virtual cut if the clipboard
     // write succeeded. Disk actions report their actual results after refresh.
-    internal static bool Execute(FileAction action, string[] selected, string directory, Action<string[]> created)
+    internal static bool Execute(FileAction action, string[] selected, string directory, Action<string[]> created,
+        bool quick=false, bool useLayout=false, Action<string[]> placeCut=null,Func<string[],bool,bool> validateCut=null)
     {
         return Run(delegate {
             switch (action) {
                 case FileAction.NewFolder:
                 case FileAction.NewText:
-                    NewItem(directory,action==FileAction.NewText?".txt":null,Desk.AfterFile,created);
+                case FileAction.NewMarkdown:
+                    NewItem(directory,action==FileAction.NewText?".txt":action==FileAction.NewMarkdown?".md":null,
+                        Desk.AfterFile,created,quick);
                     return;
                 case FileAction.Paste:
                 case FileAction.PasteLink:
-                    Paste(directory,action==FileAction.PasteLink,Desk.Renamed,Desk.AfterFile,created);
+                    Paste(directory,action==FileAction.PasteLink,Desk.Renamed,Desk.AfterFile,created,quick,useLayout,placeCut,validateCut);
                     return;
             }
             // Reject a mixed selection instead of silently deleting or cutting
@@ -53,7 +60,7 @@ internal static class LocalFiles
             var files=selected.Distinct(Same).ToArray();
             switch (action) {
                 case FileAction.Copy: case FileAction.Cut:
-                    SetFiles(files,action==FileAction.Cut); return;
+                    SetFiles(files,action==FileAction.Cut,useLayout); return;
                 case FileAction.CopyPath:
                     ClipboardAccess(()=>Clipboard.SetText(String.Join(Environment.NewLine,files))); return;
                 case FileAction.Recycle:
@@ -69,9 +76,9 @@ internal static class LocalFiles
         });
     }
 
-    static MenuItem Add(ItemsControl menu, string caption, Action clicked)
+    static MenuItem Add(ItemsControl menu, string caption, Action clicked,string shortcut="")
     {
-        var item = new MenuItem { Header = caption };
+        var item = new MenuItem { Header = caption, InputGestureText=shortcut };
         if (clicked != null) item.Click += delegate(object sender, RoutedEventArgs e) {
             e.Handled = true;
             Run(clicked);
@@ -80,38 +87,50 @@ internal static class LocalFiles
         return item;
     }
 
-    public static void Append(ItemsControl menu, string[] selected, string directory, Action<string,string> renamed, Action refresh)
+    public static void Append(ItemsControl menu, string[] selected, string directory, Action<string,string> renamed, Action refresh,
+        Action<FileAction> dispatch=null)
     {
         var files = (selected ?? new string[0]).Where(Desk.Local).Distinct(Same).ToArray();
         bool dest = IsPlainDirectory(directory);
         bool single = files.Length == 1;
         renamed = renamed ?? delegate {};
         refresh = refresh ?? delegate {};
+        Func<FileAction,Action,Action> route=(key,original)=>dispatch==null?original:(Action)(()=>dispatch(key));
         if (files.Length > 0) {
-            Add(menu, "复制", () => SetFiles(files, false));
-            Add(menu, "剪切", () => SetFiles(files, true));
-            Add(menu, "复制完整路径", () => ClipboardAccess(()=>Clipboard.SetText(String.Join(Environment.NewLine, files))));
+            Add(menu, "复制", route(FileAction.Copy,()=>SetFiles(files,false)),"Ctrl+C");
+            Add(menu, "剪切", route(FileAction.Cut,()=>SetFiles(files,true)),"Ctrl+X");
+            Add(menu, "复制完整路径", route(FileAction.CopyPath,()=>ClipboardAccess(()=>Clipboard.SetText(String.Join(Environment.NewLine,files)))),"Ctrl+Shift+C");
             if (single) {
-                Add(menu, "在资源管理器中选中", () => SelectInExplorer(files[0]));
-                Add(menu, "重命名文件或文件夹…", () => Rename(files[0], renamed, refresh));
-                Add(menu, "属性", () => ShowProperties(files[0]));
+                Add(menu, "打开文件所在位置", () => SelectInExplorer(files[0]),"Ctrl+Enter");
+                Add(menu, "重命名…", route(FileAction.Rename,()=>Rename(files[0],renamed,refresh)),"F2");
+                Add(menu, "属性", () => ShowProperties(files[0]),"Alt+Enter");
             }
             string parent = dest ? directory : Path.GetDirectoryName(files[0]);
             if (Desk.Local(parent) && (dest || files.All(p => Same.Equals(parent,Path.GetDirectoryName(p)))))
                 Add(menu, "整理至新文件夹…", () => GroupFiles(files, parent, renamed, refresh));
-            Add(menu, "移到回收站…", () => Recycle(files, renamed, refresh));
+            Add(menu, "移到回收站…", () => Recycle(files, renamed, refresh),"Del");
         }
         if (dest) {
-            Add(menu, "粘贴…", () => Paste(directory, false, renamed, refresh));
-            Add(menu, "粘贴为快捷方式…", () => Paste(directory, true, renamed, refresh));
+            var paste=Add(menu, "粘贴…", route(FileAction.Paste,()=>Paste(directory,false,renamed,refresh)),"Ctrl+V");
+            var link=Add(menu, "粘贴为快捷方式…", route(FileAction.PasteLink,()=>Paste(directory,true,renamed,refresh)),"Ctrl+Shift+V");
+            paste.IsEnabled=link.IsEnabled=HasFileDrop();
             var create = Add(menu, "新建", null);
-            Add(create, "文件夹…", () => NewItem(directory, null, refresh));
-            Add(create, "文本文档…", () => NewItem(directory, ".txt", refresh));
-            Add(create, "Markdown 文档…", () => NewItem(directory, ".md", refresh));
+            Add(create, "文件夹…", route(FileAction.NewFolder,()=>NewItem(directory,null,refresh)),"Ctrl+Shift+N");
+            Add(create, "文本文档…", route(FileAction.NewText,()=>NewItem(directory,".txt",refresh)),"Ctrl+Shift+T");
+            Add(create, "Markdown 文档…", route(FileAction.NewMarkdown,()=>NewItem(directory,".md",refresh)));
         }
     }
 
     static void Require(bool ok, string reason) { if (!ok) throw new IOException(reason); }
+
+    internal static Desk.FileIdentity Identify(string path){
+        Desk.FileIdentity id;
+        Require(Desk.IdentityOf(path,out id),"无法验证文件身份，请在资源管理器中操作。\n"+path);
+        return id;
+    }
+    static void VerifySource(string path,Desk.FileIdentity id){
+        Require(id.Same(Identify(path)),"原文件已被替换，操作已取消。\n"+path);
+    }
 
     static bool IsPlainDirectory(string path)
     {
@@ -202,15 +221,15 @@ internal static class LocalFiles
         if (!CreateDirectoryW(path, IntPtr.Zero)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
     }
 
-    static void NewItem(string directory, string ext, Action refresh, Action<string[]> created=null)
+    static void NewItem(string directory, string ext, Action refresh, Action<string[]> created=null, bool quick=false)
     {
         string proposed = Suggest(directory,ext == null ? "新建文件夹" : "新建文档",ext ?? "");
-        string name = Dialogs.Ask(ext == null ? "新建文件夹" : "新建文档", proposed, proposed.Length-(ext??"").Length);
+        string name = quick?proposed:Dialogs.Ask(ext == null ? "新建文件夹" : "新建文档", proposed, proposed.Length-(ext??"").Length);
         if (String.IsNullOrWhiteSpace(name)) return;
         if (ext != null && !name.EndsWith(ext,StringComparison.OrdinalIgnoreCase)) name += ext;
         string path = NameIn(directory, name);
         Unused(path);
-        if (!Confirm("新建项目", "将在磁盘上创建\n" + path)) return;
+        if (!quick&&!Confirm("新建项目", "将在磁盘上创建\n" + path)) return;
         Full(Path.GetDirectoryName(path));
         if (ext == null) MakeDirectory(path);
         else using (File.Open(path,FileMode.CreateNew,FileAccess.Write,FileShare.None)) {}
@@ -220,24 +239,75 @@ internal static class LocalFiles
 
     internal static void Rename(string path, Action<string,string> renamed, Action refresh, Action<string[]> created=null)
     {
-        path = Source(path);
-        var leaf=Path.GetFileName(path);
-        string ext=Directory.Exists(path) ? "" : Path.GetExtension(leaf);
-        int stem=leaf.Length-ext.Length;
-        string name = Dialogs.Ask("重命名磁盘上的项目", leaf, stem>0 ? stem : leaf.Length);
+        int stem;
+        string leaf=RenameText(path,out stem);
+        var id=Identify(path);
+        string name=Dialogs.Ask("重命名磁盘上的项目",leaf,stem);
         if (String.IsNullOrWhiteSpace(name)) return;
-        if ((Same.Equals(ext,".lnk") || Same.Equals(ext,".url")) && !name.EndsWith(ext,StringComparison.OrdinalIgnoreCase))
-            name+=ext;
-        string next = NameIn(Path.GetDirectoryName(path),name);
-        if (next == path) return;
-        if (!Same.Equals(path,next)) Unused(next);
-        string note = File.Exists(path) && !Same.Equals(Path.GetExtension(path),Path.GetExtension(next))
-            ? "\n\n扩展名将改变，可能无法用原程序打开。" : "";
-        if (!Confirm("重命名", "原路径\n" + path + "\n\n新路径\n" + next + note)) return;
-        Move(path,next);
+        string next=CommitRename(path,name,false,()=>id.Same(Identify(path)));
+        if(next==null)return;
         renamed(path,next);
         refresh();
         if (created!=null) created(new[]{next});
+    }
+
+    static string RenameExtension(string path)
+    {
+        var attr=File.GetAttributes(path);
+        Require((attr&FileAttributes.System)==0,"系统项目不能在此重命名。");
+        string leaf=Path.GetFileName(path);
+        string ext=(attr&FileAttributes.Directory)!=0?"":Path.GetExtension(leaf);
+        return ext.Length==leaf.Length?"":ext;
+    }
+
+    static bool ShortcutExtension(string ext)
+    {
+        return Same.Equals(ext,".lnk")||Same.Equals(ext,".url");
+    }
+
+    internal static string RenameText(string path,out int stem)
+    {
+        path=Source(path);
+        string ext=RenameExtension(path);
+        string leaf=Path.GetFileName(path);
+        stem=leaf.Length-ext.Length;
+        // Preserve the actual name even when the desktop hides ".exe" or
+        // a shortcut suffix. Windows never edits the shortcut extension.
+        return ShortcutExtension(ext)?leaf.Substring(0,stem):leaf;
+    }
+
+    internal static string CommitRename(string path,string name,bool inline,Func<bool> sameTarget=null)
+    {
+        path=Source(path);
+        string ext=RenameExtension(path);
+        Require(!String.IsNullOrWhiteSpace(name),"请输入文件或文件夹名称。");
+        if(ShortcutExtension(ext)){
+            if(name==Path.GetFileNameWithoutExtension(path))return null;
+            if(name.EndsWith(ext,StringComparison.OrdinalIgnoreCase))name=name.Substring(0,name.Length-ext.Length);
+            Require(!String.IsNullOrWhiteSpace(name)&&name.TrimEnd(' ','.')==name,"请输入有效的快捷方式名称。");
+            name+=ext;
+        }
+        string next = NameIn(Path.GetDirectoryName(path),name);
+        if(next==path)return null;
+        if (!Same.Equals(path,next)) Unused(next);
+        string nextExt=Path.GetExtension(name);
+        if(name.Length==nextExt.Length)nextExt="";
+        string note = File.Exists(path) && !Same.Equals(ext,nextExt)
+            ? "\n\n扩展名将改变，可能无法用原程序打开。" : "";
+        if((!inline||note.Length>0)&&!Confirm("重命名","原路径\n"+path+"\n\n新路径\n"+next+note))return null;
+        Require(sameTarget==null||sameTarget(),"原文件已被移动或替换，未改动当前文件。");
+        Move(path,next);
+        return next;
+    }
+
+    internal static void ReplayRename(string source,string destination)
+    {
+        var previous=Source(source);
+        var folder=Path.GetDirectoryName(previous);
+        var next=NameIn(folder,Path.GetFileName(destination));
+        Require(Same.Equals(next,destination),"无法跨目录撤销重命名。");
+        if(!Same.Equals(previous,next))Unused(next);
+        Move(previous,next);
     }
 
     [DllImport("kernel32.dll", EntryPoint="MoveFileExW", CharSet=CharSet.Unicode, SetLastError=true)]
@@ -251,16 +321,20 @@ internal static class LocalFiles
         if (!MoveFileExW(path,to,0)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
     }
 
-    static void SetFiles(string[] files, bool cut)
+    static void SetFiles(string[] files, bool cut, bool useLayout=false)
     {
         var data = new DataObject();
         var paths=files.Select(Source).ToArray();
         data.SetData(DataFormats.FileDrop,paths);
         data.SetData(DropEffect,new MemoryStream(BitConverter.GetBytes(cut ? 2 : 1)));
+        // Keep a real CF_HDROP for Explorer. The extra marker prevents a
+        // stale virtual cut from ever falling back to a physical desktop move.
+        if(cut&&useLayout)data.SetData(LayoutCut,new MemoryStream(new byte[]{1}));
         ClipboardAccess(()=>Clipboard.SetDataObject(data,true),delegate{
             var posted=Clipboard.GetDataObject();
             var actual=posted==null?null:posted.GetData(DataFormats.FileDrop,false) as string[];
-            return actual!=null&&paths.SequenceEqual(actual,Same)&&IsCut(posted)==cut;
+            return actual!=null&&paths.SequenceEqual(actual,Same)&&IsCut(posted)==cut&&
+                posted.GetDataPresent(LayoutCut,false)==(cut&&useLayout);
         });
     }
 
@@ -326,34 +400,81 @@ internal static class LocalFiles
         } finally { ReleaseStgMedium(ref medium); }
     }
 
-    static void Paste(string directory, bool link, Action<string,string> renamed, Action refresh, Action<string[]> created=null)
+    internal static bool IsCurrentCut(string[] paths,bool logical)
+    {
+        bool match=false;
+        ClipboardAccess(delegate{
+            var data=Clipboard.GetDataObject();
+            var list=data==null?null:data.GetData(DataFormats.FileDrop,false) as string[];
+            match=list!=null&&list.SequenceEqual(paths,Same)&&IsCut(data)&&data.GetDataPresent(LayoutCut,false)==logical;
+        });
+        return match;
+    }
+    static void Paste(string directory, bool link, Action<string,string> renamed, Action refresh, Action<string[]> created=null,
+        bool quick=false,bool useLayout=false,Action<string[]> placeCut=null,Func<string[],bool,bool> validateCut=null)
     {
         Require(IsPlainDirectory(directory),"请选择有效的本地目标文件夹。");
-        IDataObject data=null;
+        bool cut=false,group=false;
         string[] files=null;
         ClipboardAccess(delegate{
-            data=Clipboard.GetDataObject();
+            uint before=GetClipboardSequenceNumber();
+            var data=Clipboard.GetDataObject();
             files=data==null?null:data.GetData(DataFormats.FileDrop,false) as string[];
+            cut=!link&&files!=null&&IsCut(data);
+            group=cut&&data.GetDataPresent(LayoutCut,false);
+            Require(before==GetClipboardSequenceNumber(),"剪贴板内容有变化，请重新操作。");
         });
         Require(files != null && files.Length > 0, "剪贴板里没有可粘贴的文件或文件夹。");
-        Transfer(files, directory, link ? Mode.Link : IsCut(data) ? Mode.Move : Mode.Copy, null, renamed, refresh, created);
+        if(group)Require(validateCut!=null,"剪切的图标已变化，请重新剪切。");
+        if(cut&&validateCut!=null&&!validateCut(files,group))return;
+        if(group&&useLayout){
+            Require(placeCut!=null,"请重新剪切要移动的图标。");
+            placeCut(files);
+            return;
+        }
+        Transfer(files,directory,link?Mode.Link:cut?Mode.Move:Mode.Copy,null,renamed,refresh,created,quick);
     }
 
     public static void CopyInto(string[] paths, string directory, Action refresh)
     {
         Run(() => Transfer(paths, directory, Mode.Copy, null, delegate {}, refresh ?? delegate {}));
     }
+    internal static void DuplicateDrop(string[] paths,string directory,bool link,Action<string[]> created){
+        Run(()=>Transfer(paths,directory,link?Mode.Link:Mode.Copy,null,delegate{},Desk.AfterFile,created,true));
+    }
 
     static void GroupFiles(string[] files, string parent, Action<string,string> renamed, Action refresh)
     {
+        var paths=files.Select(Source).Distinct(Same).ToArray();
+        var identities=paths.Select(Identify).ToArray();
         string name = Dialogs.Ask("整理至新文件夹", Suggest(parent, "新建文件夹", ""));
-        if (!String.IsNullOrWhiteSpace(name)) Transfer(files,parent,Mode.Move,name,renamed,refresh);
+        if(String.IsNullOrWhiteSpace(name))return;
+        for(int i=0;i<paths.Length;i++)VerifySource(paths[i],identities[i]);
+        Transfer(paths,parent,Mode.Move,name,renamed,refresh);
     }
 
     enum Mode { Copy, Move, Link }
 
+    // Source has already normalized these absolute paths and expanded aliases.
+    // A same-directory batch needs no index or parent substrings.
+    internal static bool HasNestedSelection(string[] paths)
+    {
+        if (paths.Length < 2) return false;
+        int shortest = paths.Min(p => p.Length);
+        HashSet<string> selected = null;
+        foreach (string path in paths) {
+            for (int end = path.LastIndexOf('\\'); end >= shortest; end = path.LastIndexOf('\\',end-1)) {
+                if (selected == null) selected = new HashSet<string>(paths,Same);
+                if (selected.Contains(path.Substring(0,end))) return true;
+            }
+        }
+        return false;
+    }
+
     static string[] Targets(string[] from, string folder, Mode kind)
     {
+        if (kind == Mode.Move)
+            Require(!HasNestedSelection(from), "请勿同时移动文件夹及其内部项目。");
         var reserved = new HashSet<string>(Same);
         var targets = new List<string>();
         foreach (var f in from) {
@@ -366,8 +487,6 @@ internal static class LocalFiles
                 if (kind == Mode.Move) {
                     Require(Same.Equals(Path.GetPathRoot(f),Path.GetPathRoot(folder)),
                         "跨盘移动请使用资源管理器，或先复制到目标磁盘。");
-                    Require(!from.Any(other => f.StartsWith(other+"\\",StringComparison.OrdinalIgnoreCase)),
-                        "请勿同时移动文件夹及其内部项目。");
                 }
             }
             string dest = Path.Combine(folder,leaf);
@@ -385,7 +504,7 @@ internal static class LocalFiles
         return targets.ToArray();
     }
 
-    static void Transfer(string[] files, string directory, Mode kind, string sub, Action<string,string> renamed, Action refresh, Action<string[]> created=null)
+    static void Transfer(string[] files, string directory, Mode kind, string sub, Action<string,string> renamed, Action refresh, Action<string[]> created=null,bool quick=false)
     {
         var from = (files ?? new string[0]).Select(Source).Distinct(Same).ToArray();
         if (from.Length == 0) return;
@@ -405,15 +524,22 @@ internal static class LocalFiles
         string title = kind == Mode.Link ? "创建快捷方式" : kind == Mode.Copy ? "复制文件" : "移动文件";
         string effect = kind == Mode.Move ? "会移动实际文件，原位置将不再保留这些项目。" :
             (kind == Mode.Copy ? "保留原文件。" : "仅新建指向原文件的快捷方式。") + "同名项目将自动编号。";
-        if (!Confirm(title, Preview(indices.Select(i=>from[i]).ToArray()) + "\n\n" + (sub == null ? "目标文件夹" : "新建目标文件夹") +
+        bool simpleCopy=quick&&sub==null&&(kind==Mode.Copy||kind==Mode.Link)&&
+            from.All(p=>File.Exists(p)&&Same.Equals(Path.GetDirectoryName(p),folder));
+        var ids=kind==Mode.Move?from.Select(Identify).ToArray():null;
+        if (!simpleCopy&&!Confirm(title, Preview(indices.Select(i=>from[i]).ToArray()) + "\n\n" + (sub == null ? "目标文件夹" : "新建目标文件夹") +
             "\n" + folder + "\n\n" + effect)) return;
         if (kind == Mode.Copy) { CopyAsync(from,targets,refresh,created); return; }
+        if(ids!=null)foreach(int i in indices)VerifySource(from[i],ids[i]);
         if (sub != null) MakeDirectory(folder);
         int completed = 0;
         try {
             foreach (int i in indices) {
                 if (kind == Mode.Link) Shortcut(from[i],targets[i]);
-                else { Move(from[i],targets[i]); renamed(from[i],targets[i]); }
+                else {
+                    if(completed!=0)VerifySource(from[i],ids[i]);
+                    Move(from[i],targets[i]); renamed(from[i],targets[i]);
+                }
                 completed++;
             }
         } catch (Exception ex) {
@@ -472,15 +598,29 @@ internal static class LocalFiles
     {
         Source(src);
         Full(Path.GetDirectoryName(dst));
+        // A second program can claim the destination during the confirmation.
+        // The subsequent move also refuses replacement if a race occurs later.
+        Unused(dst);
+        string temp = Path.Combine(Path.GetDirectoryName(dst),Guid.NewGuid().ToString("N")+".lnk");
+        Unused(temp);
         Type t = Type.GetTypeFromProgID("WScript.Shell",true);
         object shell = Activator.CreateInstance(t);
-        string temp = Path.Combine(Path.GetDirectoryName(dst),Guid.NewGuid().ToString("N")+".lnk");
         object link = null;
         try {
             link = t.InvokeMember("CreateShortcut",System.Reflection.BindingFlags.InvokeMethod,null,shell,new object[]{temp});
             link.GetType().InvokeMember("TargetPath",System.Reflection.BindingFlags.SetProperty,null,link,new object[]{src});
             link.GetType().InvokeMember("Save",System.Reflection.BindingFlags.InvokeMethod,null,link,null);
-            Move(temp,dst);
+            var created=Identify(temp);
+            try { Move(temp,dst); }
+            catch {
+                Desk.FileIdentity current;
+                if(Desk.IdentityOf(temp,out current)&&created.Same(current)){
+                    try { File.Delete(temp); }
+                    catch(IOException) {}
+                    catch(UnauthorizedAccessException) {}
+                }
+                throw;
+            }
         } finally {
             if (link != null) Marshal.ReleaseComObject(link);
             Marshal.ReleaseComObject(shell);
@@ -513,16 +653,18 @@ internal static class LocalFiles
     static void Recycle(string[] files, Action<string,string> renamed, Action refresh)
     {
         var paths = files.Select(Source).Distinct(Same).ToArray();
+        Require(!HasNestedSelection(paths), "请勿同时选中文件夹及其内部项目。");
         foreach (string p in paths) {
             Require(new DriveInfo(Path.GetPathRoot(p)).DriveType == DriveType.Fixed,
                 "此处只允许从本地固定磁盘移到回收站。");
             Require(!p.Substring(3).StartsWith("$Recycle.Bin",StringComparison.OrdinalIgnoreCase), "不能在回收站内执行此操作。");
-            Require(!paths.Any(other => p.StartsWith(other + "\\",StringComparison.OrdinalIgnoreCase)),
-                "请勿同时选中文件夹及其内部项目。");
         }
+        var ids=paths.ToDictionary(p=>p,Identify,Same);
         if (!Confirm("移到回收站", Preview(paths) + "\n\n将磁盘上的项目移到系统回收站，快捷方式的目标不会被删除。\n如果系统提示永久删除，请选取消。")) return;
+        foreach(string p in paths)VerifySource(p,ids[p]);
         try {
             foreach(string p in paths) {
+                if(paths.Length>1)VerifySource(p,ids[p]);
                 if (!RecycleOne(p)) {
                     Dialogs.Notice("回收站","系统未确认移入回收站，后续操作已停止。请检查原位置。\n"+p,null,true);
                     break;

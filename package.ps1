@@ -39,6 +39,8 @@ $tests=@(
     'Tests/FrameDropCheck.cs','Tests/verify-frame-drop.ps1',
     'Tests/DesktopDropCheck.cs','Tests/verify-desktop-drop.ps1',
     'Tests/NavigationCheck.cs','Tests/verify-navigation.ps1',
+    'Tests/ExplorerCheck.cs','Tests/verify-explorer.ps1',
+    'Tests/InlineRenameCheck.cs','Tests/verify-inline-rename.ps1',
     'Tests/FileCommandsCheck.cs','Tests/verify-file-commands.ps1',
     'Tests/PositionCheck.cs','Tests/verify-positions.ps1',
     'Tests/IsolatedOle.cs','Tests/verify-ole.ps1',

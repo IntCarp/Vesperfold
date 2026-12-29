@@ -30,6 +30,24 @@ internal sealed partial class Frame {
     internal void NavClear(){ClearFiles();}
     internal int NavPage {get{return page;}}
     internal double NavScroll {get{return viewer.VerticalOffset;}}
+    internal double NavLimit {get{return viewer.ScrollableHeight;}}
+    internal bool WaitForBandScroll(){
+        var waiting=new DispatcherFrame();
+        var deadline=new DispatcherTimer{Interval=TimeSpan.FromSeconds(2)};
+        deadline.Tick+=delegate{waiting.Continue=false;};
+        double start=viewer.VerticalOffset;
+        ScrollChangedEventHandler changed=delegate{if(viewer.VerticalOffset!=start)waiting.Continue=false;};
+        viewer.ScrollChanged+=changed;
+        try{deadline.Start();Dispatcher.PushFrame(waiting);}
+        finally{deadline.Stop();viewer.ScrollChanged-=changed;}
+        return start!=viewer.VerticalOffset;
+    }
+    internal System.Drawing.Rectangle NavViewport(){
+        var p=viewer.PointToScreen(new Point());
+        var q=viewer.PointToScreen(new Point(viewer.ActualWidth,viewer.ActualHeight));
+        return System.Drawing.Rectangle.FromLTRB((int)Math.Round(p.X),(int)Math.Round(p.Y),
+            (int)Math.Round(q.X),(int)Math.Round(q.Y));
+    }
     internal int NavColumns(){
         var cells=new System.Collections.Generic.List<FileCell>();
         MeasureFileCells(cells);
@@ -87,6 +105,16 @@ internal static partial class Desk {
         CancelFileBand();
         ExpectNavigation(f.NavSelected().SequenceEqual(files.Take(2))&&FileBandHandle==IntPtr.Zero,
             "band cancellation restores selection and releases the layer");
+        UpdateFileBand(f,two,ModifierKeys.None,false);
+        f.MoveCommandCursor(files[4],ModifierKeys.None,false);
+        CancelFileBand();
+        ExpectNavigation(f.NavSelected().SequenceEqual(new[]{files[4]}),
+            "a late cancel never replaces a newer selection");
+        UpdateFileBand(f,two,ModifierKeys.None,false);
+        f.Build();DrawNavigation();
+        UpdateFileBand(f,one,ModifierKeys.None,true);
+        ExpectNavigation(f.NavSelected().SequenceEqual(new[]{files[4]}),
+            "rebuilding a frame invalidates the old drag geometry");
         UpdateFileBand(f,f.BandArea(files[40]),ModifierKeys.None,true);
         ExpectNavigation(!f.NavSelected().Any(),"band skips scrolled-out cells");
         int cols=f.NavColumns();
@@ -102,6 +130,8 @@ internal static partial class Desk {
             "Ctrl plus Space toggles the focused item");
         ExpectNavigation(Nav(f,Key.Space,files[2],ModifierKeys.Control)&&f.NavSelected().SequenceEqual(files.Take(2)),
             "a second Ctrl plus Space deselects the item");
+        ExpectNavigation(Nav(f,Key.Space,files[2])&&f.NavSelected().SequenceEqual(new[]{files[2]}),
+            "Space selects the focused item without opening it");
         ExpectNavigation(Nav(f,Key.Down,files[2+cols])&&Nav(f,Key.Up,files[2]),"vertical movement preserves the painted column");
         ExpectNavigation(Nav(f,Key.Left,files[1]),"arrow left follows order");
         ExpectNavigation(Nav(f,Key.End,files[104])&&f.NavPage==1&&Nav(f,Key.Home,files[0])&&f.NavPage==0,
@@ -112,6 +142,10 @@ internal static partial class Desk {
         ExpectNavigation(Nav(f,Key.Left,files[95])&&f.NavPage==0,"left returns across a page boundary");
         ExpectNavigation(Nav(f,Key.Down,files[96+(95%cols)])&&f.NavPage==1,"down crosses a page in the same column");
         ExpectNavigation(Nav(f,Key.Up,files[95])&&f.NavPage==0,"up returns to the previous page's last row");
+        box.Dates=true;f.Build();DrawNavigation();
+        f.MoveCommandCursor(files[96],ModifierKeys.None,false);DrawNavigation();
+        ExpectNavigation(Nav(f,Key.Up,files[95-(95%cols)])&&Nav(f,Key.Down,files[96]),
+            "date-grouped Up and Down preserve the first column at a page boundary");
         box.List=true;box.Dates=true;f.Build();DrawNavigation();
         ExpectNavigation(Nav(f,Key.Home,files[0])&&Nav(f,Key.Down,files[1])&&Nav(f,Key.Up,files[0]),
             "list traversal ignores group labels");
@@ -140,11 +174,73 @@ internal static partial class Desk {
         ExpectNavigation(f.TypeToSelect("a",3400)&&f.CommandCursor==files[0],"expired prefix wraps around");
         ExpectNavigation(f.TypeToSelect("a",Int32.MaxValue-20)&&f.CommandCursor==files[1]&&
             f.TypeToSelect("n",Int32.MinValue+20)&&f.CommandCursor==files[2],"timestamp wraparound retains the prefix");
+        ExpectNavigation(f.TypeToSelect("Ant",Environment.TickCount)&&!f.NavigateFiles(Key.Space,ModifierKeys.None),
+            "Space within an active name prefix is reserved for text input");
         box.Filter="文档";f.Build();DrawNavigation();
         ExpectNavigation(f.TypeToSelect("z",5000)&&f.CommandCursor==files[2],"type lookup respects the active filter");
         ExpectNavigation(Nav(f,Key.End,files[5]),"End ignores a filtered-out item");
         box.Filter="影音";f.Build();DrawNavigation();
         ExpectNavigation(!f.TypeToSelect("a",5010)&&!f.NavigateFiles(Key.Home,ModifierKeys.None),"empty results have no keyboard destination");
+    }
+    static bool DragScroll(Frame f,System.Drawing.Point from,System.Drawing.Point to,bool final=false){
+        var rect=System.Drawing.Rectangle.FromLTRB(Math.Min(from.X,to.X),Math.Min(from.Y,to.Y),
+            Math.Max(from.X,to.X)+1,Math.Max(from.Y,to.Y)+1);
+        return UpdateFileBand(f,rect,ModifierKeys.None,final,to);
+    }
+    static void DragScrollNavigation(){
+        var box=new Box{Name="Scrollable band",W=PX(280),H=PX(255),List=true,Locked=true};
+        var files=Enumerable.Range(0,48).Select(i=>Path.Combine(Home,"scroll-"+i.ToString("D2")+".txt")).ToArray();
+        box.Items.AddRange(files);
+        Data=new Layout{Managed=false};Data.Boxes.Add(box);
+        Refresh();DrawNavigation();
+        var f=windows.Single();
+        Nav(f,Key.Home,files[0]);Nav(f,Key.Down,files[1]);
+        var clip=f.NavViewport();
+        var start=f.BandArea(files[0]).Location;
+        var bottom=new System.Drawing.Point(start.X+PX(10),clip.Bottom-1);
+        var top=new System.Drawing.Point(bottom.X,clip.Top);
+        var middle=new System.Drawing.Point(bottom.X,clip.Top+clip.Height/2);
+        ExpectNavigation(DragScroll(f,start,middle)&&!fileBand.Scrolling&&f.NavScroll==0,
+            "a drag in the middle of the list uses no scrolling timer");
+        var owner=fileBand;
+        ExpectNavigation(DragScroll(f,start,bottom)&&owner.Scrolling&&f.NavScroll==0,
+            "edge scrolling is armed without an immediate jump");
+        var visible=f.NavSelected().Length;
+        ExpectNavigation(f.WaitForBandScroll()&&owner.Scrolling,
+            "a held pointer starts scrolling without another mouse move");
+        for(int i=0;i<150&&owner.Scrolling;i++)owner.AdvanceScroll();
+        ExpectNavigation(f.NavScroll>0&&Math.Abs(f.NavScroll-f.NavLimit)<.01&&!owner.Scrolling,
+            "reaching the last row suspends the timer");
+        ExpectNavigation(visible<files.Length&&f.NavSelected().SequenceEqual(files),
+            "scrolling keeps scrolled-out rows selected from the original press");
+        ExpectNavigation(DragScroll(f,start,top)&&owner.Scrolling,
+            "dragging back to the top edge reverses the scroll direction");
+        for(int i=0;i<150&&owner.Scrolling;i++)owner.AdvanceScroll();
+        ExpectNavigation(f.NavScroll==0&&!owner.Scrolling&&f.NavSelected().SequenceEqual(files.Take(1)),
+            "returning to the first row contracts the selection and stops scrolling");
+        DragScroll(f,start,bottom);owner.AdvanceScroll();
+        var offset=f.NavScroll;
+        DragScroll(f,start,middle);owner.AdvanceScroll();
+        ExpectNavigation(offset>0&&offset==f.NavScroll&&!owner.Scrolling,
+            "moving away from the edge stops scrolling");
+        DragScroll(f,start,bottom);
+        CancelFileBand();owner.AdvanceScroll();
+        ExpectNavigation(!FileBandActive&&!owner.Scrolling&&offset==f.NavScroll&&
+            f.NavSelected().SequenceEqual(new[]{files[1]}),"cancel stops scrolling and restores the selection");
+        DragScroll(f,start,bottom);owner=fileBand;
+        f.Hide();owner.AdvanceScroll();
+        ExpectNavigation(!FileBandActive&&!owner.Scrolling&&offset==f.NavScroll,
+            "hiding the target immediately stops the band and its timer");
+        DrawNavigation();box.List=false;f.Build();DrawNavigation();
+        Nav(f,Key.Home,files[0]);
+        clip=f.NavViewport();start=f.BandArea(files[0]).Location;
+        bottom=new System.Drawing.Point(clip.Right-1,clip.Bottom-1);
+        DragScroll(f,start,bottom);owner=fileBand;
+        owner.AdvanceScroll();offset=f.NavScroll;
+        var gridSelection=f.NavSelected();
+        ExpectNavigation(offset>0&&owner.Scrolling&&DragScroll(f,start,bottom,true)&&!owner.Scrolling&&
+            !FileBandActive&&f.NavSelected().SequenceEqual(gridSelection),
+            "releasing a grid drag commits the scrolled selection and stops the timer");
     }
     static void ResultNavigation(){
         var box=new Box{Name="Results",W=PX(280),H=PX(245),List=true};
@@ -248,7 +344,7 @@ internal static partial class Desk {
         ExpectNavigation(Frame.FileShortcut(Key.V,ModifierKeys.Control)==FileAction.Paste,"Ctrl+V paste");
         ExpectNavigation(Frame.FileShortcut(Key.N,ModifierKeys.Control|ModifierKeys.Shift)==FileAction.NewFolder,"Ctrl+Shift+N create folder");
         ExpectNavigation(Frame.FileShortcut(Key.Delete,ModifierKeys.Control)==null,"no Ctrl+Delete file action");
-        GridNavigation();PrefixNavigation();ResultNavigation();DesktopNavigation();
+        GridNavigation();DragScrollNavigation();PrefixNavigation();ResultNavigation();DesktopNavigation();
         ExpectNavigation(!HasUndo&&!Directory.Exists(Home)&&Actions==null,"no layout undo, configuration writes or live input subscription");
         foreach(var window in windows)window.Close();
         windows.Clear();

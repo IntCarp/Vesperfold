@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param([switch]$Hardware)
 $ErrorActionPreference='Stop'
-$checks=@('ui','gesture','hover','frame-search','menu','native-menu','frame-drop','desktop-drop','positions','navigation','file-commands','ole','themes','meter-extras','meter-panel','heat')
+$checks=@('ui','gesture','hover','frame-search','menu','native-menu','frame-drop','desktop-drop','positions','navigation','file-commands','inline-rename','explorer','ole','themes','meter-extras','meter-panel','heat')
 if($Hardware){$checks+=@('monitor','telemetry')}
 foreach($name in $checks){
     Write-Output "== $name =="

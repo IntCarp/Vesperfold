@@ -37,6 +37,7 @@ internal sealed partial class Frame {
     }
     void FrameSearchKey(object sender,KeyEventArgs e){
         if(!FrameSearching||e.Handled||e.Key!=Key.Escape)return;
+        if(root.IsKeyboardFocused&&(selected.Count!=0||pendingCut!=null))return;
         e.Handled=true;ToggleFrameSearch();
     }
     void SetSearchHint(string text){

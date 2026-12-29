@@ -213,9 +213,10 @@ internal static partial class NativeFileMenu
 
         internal bool ShellId(uint id) { return id>=First && id<=Last && id-First<Count; }
 
-        internal bool IsRename(uint id)
+        internal bool IsRename(uint id){return CommandVerb(id)=="rename";}
+        internal string CommandVerb(uint id)
         {
-            if (!ShellId(id)) return false;
+            if (!ShellId(id)) return null;
             const int size=256;
             IntPtr buffer=Marshal.AllocCoTaskMem(size*2);
             try
@@ -227,10 +228,9 @@ internal static partial class NativeFileMenu
                     Marshal.WriteInt16(buffer,(size-1)*2,0);
                     Marshal.WriteByte(buffer,size-1,0);
                     string verb=mode==4?Marshal.PtrToStringUni(buffer):Marshal.PtrToStringAnsi(buffer);
-                    if (String.Equals(verb,"rename",StringComparison.OrdinalIgnoreCase)) return true;
-                    if (!String.IsNullOrEmpty(verb)) return false;
+                    if (!String.IsNullOrEmpty(verb)) return verb.ToLowerInvariant();
                 }
-                return false;
+                return null;
             }
             finally { Marshal.FreeCoTaskMem(buffer); }
         }
@@ -433,7 +433,8 @@ internal static partial class NativeFileMenu
         return true;
     }
 
-    internal static bool Show(Window owner,string[] files,Action rename,Action organize,System.Drawing.Point? screen)
+    internal static bool Show(Window owner,string[] files,Action rename,Action organize,System.Drawing.Point? screen,
+        Action<FileAction> transfer=null)
     {
         if (Desk.Testing || owner==null || !owner.CheckAccess() || !owner.IsVisible ||
             Thread.CurrentThread.GetApartmentState()!=ApartmentState.STA) return false;
@@ -458,7 +459,10 @@ internal static partial class NativeFileMenu
                 if (selected==Organize) next=organize;
                 else if (session.ShellId(selected))
                 {
-                    if (session.IsRename(selected)) { if (session.Rename) next=rename; }
+                    var verb=session.CommandVerb(selected);
+                    if (verb=="rename") { if (session.Rename) next=rename; }
+                    else if(transfer!=null&&(verb=="cut"||verb=="copy"))
+                        next=()=>transfer(verb=="cut"?FileAction.Cut:FileAction.Copy);
                     else session.Invoke(source.Handle,selected,point);
                 }
             }

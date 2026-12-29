@@ -644,8 +644,118 @@ internal static partial class Desk {
             EndDropCheck();
             Console.WriteLine("COMPLETE 3 physical-coordinate system DoDragDrop calls with mock shell");
             FileKeyScene(area);
+            HistoryScene(area);
             SearchScene(area);
         }
+    }
+    static bool historyScene;
+    static IntPtr switchDuringRefresh;
+    // Recreate just the frame visibility part of ShowFrames, without shell
+    // changes or input hooks, on the private non-input desktop.
+    static void ShowHistoryFrames(){
+        if(!historyScene)return;
+        if(!Testing||!IsolatedOle.Safe()||SceneHost.Shell==IntPtr.Zero||Actions!=null||Hidden)
+            throw new InvalidOperationException("private history fixture required");
+        foreach(var frame in windows){
+            if(!frame.IsVisible){
+                if(frame.ShowActivated||frame.Left>=-10000||frame.Top>=-10000)throw new InvalidOperationException("unsafe history geometry");
+                frame.Show();
+            }
+            frame.PrepareDropKeys(null);
+        }
+        Order();
+        if(switchDuringRefresh!=IntPtr.Zero){
+            CheckDrop(SceneHost.ActivateLocal(switchDuringRefresh),"switch away during the refresh");
+            switchDuringRefresh=IntPtr.Zero;
+        }
+    }
+    static void HistoryScene(Area area){
+        Console.WriteLine("TEST keyboard history after the focused desktop column disappears");
+        if(!Testing||!IsolatedOle.Safe()||SceneHost.Shell==IntPtr.Zero||Directory.Exists(Home)||
+            !Home.StartsWith(Path.GetTempPath(),StringComparison.OrdinalIgnoreCase)||Dirs[0]!=Path.Combine(Home,"Desktop"))
+            throw new InvalidOperationException("private history directory required");
+        var item=SamplePath("history.txt");
+        var renamed=SamplePath("changed.txt");
+        Directory.CreateDirectory(Dirs[0]);
+        bool created=false;
+        try{
+            using(File.Open(item,FileMode.CreateNew,FileAccess.Write,FileShare.None)){created=true;}
+            EndFileHistory();
+            historyScene=true;
+            NativeLayer.Recheck=Order;
+            using(var app=new SceneHost.OrdinaryWindow(new Pixel(area.Left+area.Width/2,area.Top+area.Height/2))){
+                Data=new Layout{Managed=true,DesktopSize=0};
+                var box=new Box{Name="撤销",X=area.Right-PX(270),Y=area.Top+PX(20),W=PX(250),H=PX(190)};
+                box.Items.Add(item);Data.Boxes.Add(box);
+                Refresh();FrameDropCheck.Pump();
+                var frame=SourceFrame;
+                frame.PrepareDropKeys(item);
+                using(var drag=new TestDrag(frame,item)){
+                    Dragging.AcceptDesktop(area.Left+PX(8)+Frame.CellWidth*2,area.Top+PX(6)+Frame.CellHeight);
+                    drag.Finish(Effects.Move)();
+                }
+                var column=windows.Single(f=>f.Placed);
+                CheckDrop(box.Items.Count==0&&column.OwnsFileKey(item),"dropping the only file creates one focused floating column");
+                CheckDrop(column.RouteFileKey(Key.Z,true)&&!column.IsVisible&&frame.OwnsFileKey(item),
+                    "Ctrl+Z closes the floating column and restores both selection and focus to its original frame");
+                frame.CheckNameKeys(item);
+                CheckDrop(frame.RouteFileKey(Key.Y,true),"Ctrl+Y runs without another mouse click");
+                var restored=windows.Single(f=>f.Placed);
+                CheckDrop(restored!=column&&restored.OwnsFileKey(item),"redo selects the item on the newly created column");
+                restored.CheckNameKeys(item);
+                switchDuringRefresh=app.Handle;
+                CheckDrop(restored.RouteFileKey(Key.Z,true)&&!restored.IsVisible&&SceneHost.ActiveLocal(app.Handle)&&
+                    !frame.RouteFileKey(Key.Y,true)&&box.Items.Single()==item,"undo never steals focus back from another application");
+                EndDropCheck();EndFileHistory();
+
+                // Two distinct narrow columns whose anchors fit into a single
+                // wide column on separate rows after Ctrl+wheel.
+                Data=new Layout{Managed=true,DesktopSize=0};
+                var other=SamplePath("other.txt");
+                Data.Loose.AddRange(new[]{other,item});
+                int x=area.Left+PX(8)+Frame.CellWidth*2,y=area.Top+PX(6);
+                Data.Spots.Add(new DesktopSpot{File=other,X=x-1,Y=y+1});
+                Data.Spots.Add(new DesktopSpot{File=item,X=x+1,Y=y+Frame.CellHeight*2+1});
+                Refresh();FrameDropCheck.Pump();
+                column=windows.Single(f=>f.Placed&&f.ShowsFile(item));
+                column.PrepareDropKeys(item);
+                CheckDrop(column.RouteFileKey(Key.None,true,240)&&!column.IsVisible&&Data.DesktopSize==2,
+                    "Ctrl+wheel merges columns and closes the original focused HWND");
+                restored=windows.Single(f=>f.Placed);
+                CheckDrop(restored.OwnsFileKey(item),"focus follows the same file to the surviving column");
+                restored.CheckNameKeys(item);
+                CheckDrop(restored.RouteFileKey(Key.Z,true)&&Data.DesktopSize==0&&
+                    windows.Single(f=>f.Placed&&f.ShowsFile(item)).OwnsFileKey(item),
+                    "undo of zoom restores the selected file to a newly created column");
+                CheckDrop(restored.RouteFileKey(Key.None,true,240)&&restored.OwnsFileKey(item)&&Data.DesktopSize==2,
+                    "wheel over a sibling column preserves the active desktop selection");
+                CheckDrop(SceneHost.ActivateLocal(app.Handle)&&restored.RouteFileKey(Key.None,true,-240)&&
+                    SceneHost.ActiveLocal(app.Handle)&&Data.DesktopSize==0,"background Ctrl+wheel does not acquire keyboard focus");
+                EndDropCheck();EndFileHistory();
+
+                // The same physical file also belongs to an ordinary frame.
+                // Reload returns later than AfterFile, as it does outside tests.
+                Data=new Layout{Managed=true};
+                var mapped=new Box{Name="映射",Kind="map",Source=Dirs[0],W=PX(260),H=PX(200)};
+                Data.Boxes.AddRange(new[]{box,mapped});
+                Refresh();FrameDropCheck.Pump();
+                var view=TargetFrame;
+                view.PrepareDropKeys(item);
+                view.CommitHistoryName(Path.GetFileName(renamed));
+                CheckDrop(view.OwnsFileKey(renamed)&&File.Exists(renamed)&&SourceFrame.ShowsFile(renamed),
+                    "inline rename updates both the mapping and the ordinary frame");
+                CheckDrop(view.RouteFileKey(Key.Z,true)&&view.OwnsFileKey(item)&&File.Exists(item)&&SourceFrame.ShowsFile(item),
+                    "Ctrl+Z preserves mapping focus during delayed reload despite duplicate ordinary icon");
+                CheckDrop(view.RouteFileKey(Key.Y,true)&&view.OwnsFileKey(renamed)&&File.Exists(renamed),
+                    "Ctrl+Y can immediately repeat the mapped rename");
+            }
+        }finally{
+            NativeLayer.Recheck=null;historyScene=false;switchDuringRefresh=IntPtr.Zero;
+            EndDropCheck();EndFileHistory();
+            if(created){if(File.Exists(item))File.Delete(item);if(File.Exists(renamed))File.Delete(renamed);}
+            Directory.Delete(Dirs[0]);Directory.Delete(Home);
+        }
+        Console.WriteLine("COMPLETE isolated history and desktop reflow");
     }
     static void FileKeyScene(Area area){
         Console.WriteLine("TEST routed icon clicks and keyboard selection on both surfaces");
@@ -720,6 +830,10 @@ internal static partial class Desk {
         int steps=undo.Count;
         NativeLayer.Recheck=Order;
         try{
+            if(intoFrame){
+                source.PrepareDropKeys(item);
+                frame.PrepareDropKeys(null);
+            }
             using(var drag=new TestDrag(source,item)){
                 var move=Dragging;
                 int result;
@@ -747,13 +861,17 @@ internal static partial class Desk {
                     "native receiver disappears before commit and idle input passes through again");
                 command();command();
                 CheckDrop(undo.Count==steps+1&&All().Count(s=>s==item)==1,"one reference and one new snapshot");
-                if(!intoFrame){
+                if(intoFrame){
+                    CheckDrop(!windows.Contains(source),"the last floating source column closes on drop");
+                    frame.CheckDropKeys(item);
+                }else{
                     var spot=Data.Spots.Single();
                     CheckDrop(spot.File==item&&spot.X==cell.Left+cell.Width/2&&spot.Y==cell.Top+cell.Height/2,
                         "actual OLE destination snaps to the expected available grid cell");
                 }
             }
         }finally{
+            if(intoFrame){source.EndDropKeys();frame.EndDropKeys();}
             NativeLayer.Recheck=null;
             source.RemoveHandler(DragDrop.DragLeaveEvent,leave);frame.RemoveHandler(DragDrop.DropEvent,drop);
         }
@@ -774,14 +892,63 @@ internal sealed partial class Frame {
     bool IsolatedFileAllowed {
         get{return fileEvent&&Desk.Testing&&Desk.Actions==null&&IsolatedOle.Own(Hwnd)&&SceneHost.Shell!=IntPtr.Zero;}
     }
+    internal void PrepareDropKeys(string item){
+        fileEvent=true;
+        if(!IsolatedFileAllowed)throw new InvalidOperationException("private drop fixture required");
+        if(item==null)return; // Only the source starts with keyboard focus.
+        Select(item,ModifierKeys.None);
+        FocusFiles();FrameDropCheck.Pump();
+        IsolatedOle.Check(FileKeyFocus()&&SceneHost.NativeFocus(Hwnd),"selected icon owns keyboard focus");
+    }
+    internal void EndDropKeys(){fileEvent=false;}
+    internal bool OwnsFileKey(string item){
+        FrameDropCheck.Pump();
+        return IsolatedFileAllowed&&FileKeyFocus()&&SceneHost.NativeFocus(Hwnd)&&
+            Selection().SequenceEqual(new[]{item})&&CommandCursor==item;
+    }
+    internal void CommitHistoryName(string name){
+        IsolatedOle.Check(RouteFileKey(Key.F2)&&EditingName&&renameField.IsKeyboardFocused,"F2 starts a mapped rename");
+        renameField.Text=name;
+        var enter=new KeyEventArgs(Keyboard.PrimaryDevice,PresentationSource.FromVisual(renameField),Environment.TickCount,Key.Enter){
+            RoutedEvent=Keyboard.PreviewKeyDownEvent};
+        renameField.RaiseEvent(enter);FrameDropCheck.Pump();
+        IsolatedOle.Check(enter.Handled&&!EditingName,"Enter commits the mapped rename");
+    }
+    internal void CheckNameKeys(string item){
+        IsolatedOle.Check(RouteFileKey(Key.F2)&&EditingName&&renameField.IsKeyboardFocused,
+            "F2 edits the selected icon without another click");
+        var escape=new KeyEventArgs(Keyboard.PrimaryDevice,PresentationSource.FromVisual(renameField),Environment.TickCount,Key.Escape){
+            RoutedEvent=Keyboard.PreviewKeyDownEvent};
+        renameField.RaiseEvent(escape);FrameDropCheck.Pump();
+        IsolatedOle.Check(escape.Handled&&!EditingName&&OwnsFileKey(item)&&File.Exists(item),
+            "Escape leaves the item selected and unchanged");
+    }
+    internal void CheckDropKeys(string item){
+        IsolatedOle.Check(OwnsFileKey(item),"selection and keyboard focus follow the drop");
+        if(Directory.Exists(Desk.Home)||!Desk.Home.StartsWith(Path.GetTempPath(),StringComparison.OrdinalIgnoreCase)||
+            Desk.Dirs[0]!=Path.Combine(Desk.Home,"Desktop")||Path.GetDirectoryName(item)!=Desk.Dirs[0])
+            throw new InvalidOperationException("temporary drop fixture expected");
+        Directory.CreateDirectory(Desk.Dirs[0]);
+        bool created=false;
+        try{
+            using(File.Open(item,FileMode.CreateNew,FileAccess.Write,FileShare.None)){created=true;}
+            CheckNameKeys(item);
+            IsolatedOle.Check(SceneHost.ActivateLocal(SceneHost.Shell),"return focus to the private shell");
+            FrameDropCheck.Pump();
+        }finally{
+            if(created)File.Delete(item);
+            Directory.Delete(Desk.Dirs[0]);Directory.Delete(Desk.Home);
+        }
+    }
     // These APIs affect only this thread's input queue. Never simulate device
     // input, change the shared clipboard or issue commands against real paths.
     [DllImport("user32")] static extern bool GetKeyboardState([Out] byte[] keys);
     [DllImport("user32")] static extern bool SetKeyboardState(byte[] keys);
-    bool RouteFileKey(Key key,bool ctrl=false){
+    internal bool RouteFileKey(Key key,bool ctrl=false,int wheel=0){
         if(!IsolatedFileAllowed)throw new InvalidOperationException("private file fixture required");
-        var e=new KeyEventArgs(Keyboard.PrimaryDevice,PresentationSource.FromVisual(root),Environment.TickCount,key){
-            RoutedEvent=Keyboard.PreviewKeyDownEvent};
+        RoutedEventArgs e=wheel==0?(RoutedEventArgs)new KeyEventArgs(Keyboard.PrimaryDevice,PresentationSource.FromVisual(root),Environment.TickCount,key){
+            RoutedEvent=Keyboard.PreviewKeyDownEvent}:
+            new MouseWheelEventArgs(Mouse.PrimaryDevice,Environment.TickCount,wheel){RoutedEvent=Mouse.PreviewMouseWheelEvent};
         var original=new byte[256];
         if(!GetKeyboardState(original))throw new Win32Exception();
         var state=new byte[256];
@@ -810,12 +977,64 @@ internal sealed partial class Frame {
             FrameDropCheck.Pump();
             IsolatedOle.Check(down.Handled&&up.Handled&&Selection().Single()==items[0]&&SceneHost.Above(app,Hwnd)&&
                 SceneHost.NativeFocus(Hwnd)&&FileKeyFocus(),scope+" icon focuses its native window and WPF root without lifting it");
+            // Exercise the real F2 route with a private, inert file. The
+            // keyboard queue belongs only to this non-input desktop.
+            if(Directory.Exists(Desk.Home)||!Desk.Home.StartsWith(Path.GetTempPath(),StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("temporary fixture expected");
+            Directory.CreateDirectory(Desk.Dirs[0]);
+            try {
+                using(File.Open(items[0],FileMode.CreateNew,FileAccess.Write,FileShare.None)){}
+                IsolatedOle.Check(RouteFileKey(Key.F2)&&EditingName&&SceneHost.NativeFocus(Hwnd)&&
+                    renameField.IsKeyboardFocused&&SceneHost.Above(app,Hwnd)&&!FileKeyFocus()&&!Desk.Hidden,scope+" private F2 focuses field and stays behind app");
+                var input=renameField;
+                var comp=new TextComposition(InputManager.Current,input,"改名");
+                var text=new TextCompositionEventArgs(Keyboard.PrimaryDevice,comp){RoutedEvent=TextCompositionManager.TextInputEvent};
+                input.RaiseEvent(text);FrameDropCheck.Pump();
+                IsolatedOle.Check(input.Text.StartsWith("改名")&&File.Exists(items[0]),scope+" private F2 composition changes only pending caption");
+                var escape=new KeyEventArgs(Keyboard.PrimaryDevice,PresentationSource.FromVisual(input),Environment.TickCount,Key.Escape){
+                    RoutedEvent=Keyboard.PreviewKeyDownEvent};
+                input.RaiseEvent(escape);FrameDropCheck.Pump();
+                IsolatedOle.Check(!EditingName&&escape.Handled&&FileKeyFocus()&&!Desk.Hidden&&SceneHost.Above(app,Hwnd)&&File.Exists(items[0]),scope+" Esc returns focus to icon view");
+            }finally{
+                if(File.Exists(items[0]))File.Delete(items[0]);
+                Directory.Delete(Desk.Dirs[0]);
+                Directory.Delete(Desk.Home);
+            }
             IsolatedOle.Check(RouteFileKey(direction)&&Selection().Single()==items[1],scope+" arrow selects the next icon");
             IsolatedOle.Check(RouteFileKey(Key.A,true)&&Selection().SequenceEqual(items),scope+" Ctrl+A selects both icons");
             IsolatedOle.Check(RouteFileKey(Key.Escape)&&Selection().Length==0,scope+" Esc clears selected files");
+            CheckFileBand(app,tile,items[0],scope);
             IsolatedOle.Check(SceneHost.ActivateLocal(app)&&!RouteFileKey(Key.A,true)&&Selection().Length==0,
                 scope+" ignores Ctrl+A after focus returns to the application");
         }finally{fileEvent=false;if(tile.IsMouseCaptured)tile.ReleaseMouseCapture();}
+    }
+    void CheckFileBand(IntPtr app,Border tile,string path,string scope){
+        if(!IsolatedFileAllowed||!IsolatedOle.Safe()||!IsolatedOle.Own(app))
+            throw new InvalidOperationException("private band fixture required");
+        var center=tile.PointToScreen(new Point(tile.ActualWidth*.5,Desk.Dip(20)));
+        var at=new Pixel((int)center.X,(int)center.Y);
+        var bounds=new Area(at.X-32,at.Y-12,65,52);
+        try{
+            IsolatedOle.Check(Desk.UpdateFileBand(this,bounds,ModifierKeys.None,false),scope+" starts a private band");
+            FrameDropCheck.Pump();
+            var band=Desk.FileBandHandle;
+            IsolatedOle.Check(Desk.FileBandActive&&IsolatedOle.Own(band)&&IsolatedOle.IsWindowVisible(band)&&
+                SceneHost.Above(app,band)&&SceneHost.NoActivate(band),
+                scope+" visible selection rectangle stays below other applications");
+            IsolatedOle.Check(IsolatedOle.WindowFromPoint(at)==Hwnd&&Selection().Single()==path&&!RouteFileKey(Key.A,true),
+                scope+" click-through selection ignores Ctrl+A while held");
+            IsolatedOle.Check(Desk.UpdateFileBand(this,bounds,ModifierKeys.None,true)&&!Desk.FileBandActive&&
+                Desk.FileBandHandle==IntPtr.Zero&&!IsolatedOle.IsWindowVisible(band)&&Selection().Single()==path&&FileKeyFocus(),
+                scope+" release removes the real temporary HWND and restores file focus");
+            IsolatedOle.Check(RouteFileKey(Key.Escape)&&Selection().Length==0,scope+" Esc clears after a real band");
+            IsolatedOle.Check(Desk.UpdateFileBand(this,bounds,ModifierKeys.None,false),scope+" restarts a drag");
+            FrameDropCheck.Pump();band=Desk.FileBandHandle;
+            IsolatedOle.Check(IsolatedOle.Own(band)&&IsolatedOle.IsWindowVisible(band),scope+" second drag draws another band");
+            IsolatedOle.Check(SceneHost.ActivateLocal(app),scope+" activates the ordinary application before cancel");
+            Desk.CancelFileBand();FrameDropCheck.Pump();
+            IsolatedOle.Check(!Desk.FileBandActive&&Desk.FileBandHandle==IntPtr.Zero&&!IsolatedOle.IsWindowVisible(band)&&
+                SceneHost.ActiveLocal(app)&&Selection().Length==0,scope+" cancellation removes the rectangle without stealing focus");
+        }finally{Desk.CancelFileBand();}
     }
     bool searchEvent;
     bool IsolatedQueryAllowed {

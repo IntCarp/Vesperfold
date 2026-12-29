@@ -60,7 +60,7 @@ internal sealed partial class Frame {
         };
     }
     bool FileKeyFocus(){
-        return root.IsKeyboardFocused&&IsVisible&&IsActive&&!Folded&&!tracking&&!Desk.Busy&&
+        return root.IsKeyboardFocused&&IsVisible&&IsActive&&!Folded&&!tracking&&!Desk.Busy&&!EditingName&&!Desk.FileBandActive&&
             Desk.LiveSourcesAllowed&&Desk.Dragging==null&&Mouse.Captured==null&&
             !ComponentDispatcher.IsThreadModal&&Hwnd!=IntPtr.Zero&&FileForeground()==Hwnd;
     }
@@ -70,6 +70,7 @@ internal sealed partial class Frame {
             if(key==Key.Delete)return FileAction.Recycle;
             if(key==Key.F2)return FileAction.Rename;
         }else if(mods==ModifierKeys.Control){
+            if(key==Key.D)return FileAction.Recycle;
             if(key==Key.C||key==Key.Insert)return FileAction.Copy;
             if(key==Key.X)return FileAction.Cut;
             if(key==Key.V)return FileAction.Paste;
@@ -93,7 +94,9 @@ internal sealed partial class Frame {
         var action=FileShortcut(key,mods);
         Action run;
         if(action.HasValue)run=()=>ExecuteFileKey(action.Value);
-        else if(plain&&key==Key.Escape)run=delegate{Desk.EndPasteTargets();ClearFiles();};
+        else if(plain&&key==Key.Escape)run=CancelFileSelection;
+        else if(ctrl&&key==Key.Z)run=()=>RecallCommand(false);
+        else if(ctrl&&key==Key.Y||mods==(ModifierKeys.Control|ModifierKeys.Shift)&&key==Key.Z)run=()=>RecallCommand(true);
         else if(ctrl&&key==Key.A)run=SelectAllFiles;
         else if(ctrl&&key==Key.F)run=delegate{
             if(Loose)Desk.Search();
@@ -120,44 +123,12 @@ internal sealed partial class Frame {
         Desk.Guard(run);
     }
 
-    // Virtual cut is a one-shot operation, bound to the clipboard we wrote.
-    // No polling, clipboard listener or cross-process keyboard hook.
-    static uint cutSequence;
-    static string[] cutPaths;
-    static Box cutOwner;
-    static void ForgetCut(){
-        cutSequence=0;cutPaths=null;cutOwner=null;
-    }
-    bool PasteVirtual(){
-        if(cutPaths==null)return false;
-        if(cutSequence==0||cutSequence!=GetClipboardSequenceNumber()){
-            ForgetCut();return false;
-        }
-        var files=cutPaths;
-        var source=cutOwner;
-        bool matches=false;
-        LocalFiles.ClipboardAccess(()=>matches=Clipboard.GetFileDropList().Cast<string>().SequenceEqual(files,StringComparer.OrdinalIgnoreCase));
-        if(!matches||
-           cutSequence!=GetClipboardSequenceNumber()){
-            Desk.Notify("剪贴板已变化，请重新剪切。");return true;
-        }
-        var current=source==null?Desk.Data.Loose:source.Items;
-        if(source!=null&&(!source.Regular||!Desk.Data.Boxes.Contains(source))||
-           !files.All(p=>current.Contains(p,StringComparer.OrdinalIgnoreCase))){
-            Desk.Notify("原整理位置已经变化，请重新剪切。");return true;
-        }
-        // Disarm the shell MOVE flag before changing any layout references.
-        if(!LocalFiles.Execute(FileAction.Copy,files,null,null))return true;
-        ForgetCut();
-        if(source!=Model)Desk.Place(files,Model,-1,true,null,true);
-        SelectResults(files,ResultFocused);
-        return true;
-    }
     // A disk copy can finish after another click or after leaving and
     // returning to the same window. Neither should retarget the next Del.
     int selectionVersion,focusVersion;
     string[] mappedResults;
     string mappedSource;
+    bool mappedRename;
     bool ResultFocused {get{return !Folded&&IsVisible&&(Desk.Testing||FileKeyFocus());}}
     void CancelResultFocus(){
         focusVersion++;mappedResults=null;mappedSource=null;
@@ -165,12 +136,23 @@ internal sealed partial class Frame {
     void InvalidateResultSelection(){
         selectionVersion++;mappedResults=null;mappedSource=null;
     }
-    void SelectResults(string[] paths,bool select){
+    void SelectResults(string[] paths,bool select,bool rename=false){
         ClearFiles();
         if(!select||!ResultFocused)return;
         if(!Loose&&Model.Map&&Model.Loading){
-            mappedResults=paths;mappedSource=Model.Source;
+            mappedResults=paths;mappedSource=Model.Source;mappedRename=rename;
             return;
+        }
+        if(rename&&!Loose&&Model.Map&&paths.Length==1&&Model.Paths.Contains(paths[0],StringComparer.OrdinalIgnoreCase)){
+            // A successful create should not disappear behind this view's
+            // previous filter. Only change a still-active mapped destination.
+            bool filter=!String.IsNullOrEmpty(Model.Filter)&&Catalog.Classify(paths[0])!=Model.Filter;
+            bool query=HasFrameQuery&&Desk.Label(paths[0]).IndexOf(frameTerm,StringComparison.OrdinalIgnoreCase)<0;
+            if(filter||query){
+                if(filter){Model.Filter="";Desk.Changed();}
+                PrepareIncoming(paths.ToList(),paths[0]);
+                Build();
+            }
         }
         var keep=new HashSet<string>(paths,StringComparer.OrdinalIgnoreCase);
         var order=CommandOrder();
@@ -180,28 +162,42 @@ internal sealed partial class Frame {
         if(!Loose&&page!=index/PageSize){page=index/PageSize;Build();}
         ApplyFiles(keep,first,first,true);
         if(!Loose)RevealIncoming(first);
+        if(rename&&paths.Length==1){
+            int version=selectionVersion,focus=focusVersion;
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded,new Action(delegate{
+                if(selectionVersion!=version||focusVersion!=focus||!ResultFocused||Desk.Closing)return;
+                var owner=FileViews().FirstOrDefault(f=>f.selected.Contains(first));
+                if(owner!=null)Desk.Guard(()=>owner.BeginInlineRename(first));
+            }));
+        }
     }
     void FinishMappedResults(){
         if(mappedResults==null||Model.Loading)return;
         var paths=mappedResults;
         bool matches=Model.Map&&Desk.Eq(mappedSource,Model.Source)&&String.IsNullOrEmpty(Model.Error);
         mappedResults=null;mappedSource=null;
-        if(matches&&ResultFocused)SelectResults(paths,true);
+        if(matches&&ResultFocused)SelectResults(paths,true,mappedRename);
     }
-    void CompleteFileResults(string[] paths,int selection,int? focus,bool place){
+    void CompleteFileResults(string[] paths,int selection,int? focus,bool place,bool rename=false){
         bool current=selectionVersion==selection;
         bool select=current&&(!focus.HasValue||focus.Value==focusVersion)&&ResultFocused;
         // Still group the completed files, without clearing a new search,
         // changing page or scrolling if the user has already moved on.
         if(place)Desk.Place(paths,Model,-1,true,null,select);
-        if(current&&selectionVersion==selection)SelectResults(paths,select);
+        if(current&&selectionVersion==selection)SelectResults(paths,select,rename);
     }
-    void ExecuteFileKey(FileAction action){
+    void ExecuteFileKey(FileAction action,string[] captured=null){
         Desk.EndPasteTargets();
-        var files=Selection();
+        var files=captured??Selection();
         bool paste=action==FileAction.Paste||action==FileAction.PasteLink;
-        bool create=paste||action==FileAction.NewFolder||action==FileAction.NewText;
+        if(paste&&!Desk.Testing&&!LocalFiles.HasFileDrop())return;
+        bool newItem=action==FileAction.NewFolder||action==FileAction.NewText||action==FileAction.NewMarkdown;
+        bool create=paste||newItem;
         if(!create&&files.Length==0)return;
+        if(action==FileAction.Rename&&files.Length==1){
+            var owner=FileViews().FirstOrDefault(f=>f.visible.Contains(files[0],StringComparer.OrdinalIgnoreCase));
+            if(owner!=null&&owner.BeginInlineRename(files[0]))return;
+        }
         bool ordinary=Loose||Model.Regular;
         if(!ordinary&&!Model.Map){
             if(action==FileAction.Recycle){
@@ -213,18 +209,23 @@ internal sealed partial class Frame {
                 Desk.Notify("请在桌面、普通整理框或映射文件夹中操作。");return;
             }
         }
-        if(ordinary&&action==FileAction.Paste&&PasteVirtual())return;
+        if(create&&!ordinary&&(!String.IsNullOrEmpty(Model.Error)||!Model.Map))return;
         string directory=ordinary?Desk.Dirs[0]:Model.Source;
         var layout=Desk.Data;
         InvalidateResultSelection();
         int selection=selectionVersion;
         int? focus=null;
         bool copying=LocalFiles.Copying;
+        var originalCut=action==FileAction.Paste?pendingCut:null;
+        var identities=action==FileAction.Cut&&files.All(Desk.Local)?
+            files.Distinct(StringComparer.OrdinalIgnoreCase).ToDictionary(p=>p,LocalFiles.Identify,StringComparer.OrdinalIgnoreCase):null;
         bool ok=LocalFiles.Execute(action,files,directory,delegate(string[] paths){
+            if(originalCut!=null&&pendingCut==originalCut)FinishCut();
             if(Desk.Closing||layout!=Desk.Data||!Loose&&!layout.Boxes.Contains(Model))return;
             if(!ordinary&&Model.Map&&!Desk.Eq(directory,Model.Source))return;
-            CompleteFileResults(paths,selection,focus,create&&ordinary);
-        });
+            CompleteFileResults(paths,selection,focus,create&&ordinary,newItem);
+            if(create)Desk.EndFileHistory();
+        },true,ordinary,PasteVirtual,CheckCutFiles);
         if(!ok)return;
         // Synchronous dialogs temporarily own focus. Observe only focus
         // changes after the user has confirmed an asynchronous operation.
@@ -233,8 +234,8 @@ internal sealed partial class Frame {
             ClearFiles();selection=selectionVersion;
         }
         if(action==FileAction.Copy||action==FileAction.CopyPath||action==FileAction.Cut)ForgetCut();
-        if(action==FileAction.Cut&&ordinary){
-            cutSequence=GetClipboardSequenceNumber();cutOwner=Model;cutPaths=files;
+        if(action==FileAction.Cut){
+            TrackCut(files,Model,identities);
         }
         if(action==FileAction.Copy||action==FileAction.Cut)Desk.StartPasteTargets();
     }

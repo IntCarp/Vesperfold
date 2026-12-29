@@ -78,22 +78,41 @@ internal sealed partial class Frame {
         int column=cells.Count(c=>Math.Abs(c.Y-from.Y)<.5*from.Height&&c.X<from.X-.5*from.Width);
         if(sign>0){
             int next=start+PageSize;
-            return next<order.Length?order[Math.Min(next+column,order.Length-1)]:null;
+            if(next>=order.Length)return null;
+            int end=Math.Min(next+column,order.Length-1);
+            if(Model.Dates&&end>next){
+                var period=Catalog.Period(Catalog.Time(Model,order[next]));
+                for(int i=next+1;i<=end;i++)
+                    if(Catalog.Period(Catalog.Time(Model,order[i]))!=period)return order[i-1];
+            }
+            return order[end];
         }
         if(start==0)return null;
         int columns=ListMode?1:Math.Max(1,(int)Math.Round((Width-viewer.Margin.Left-viewer.Margin.Right-1.5)/from.Width));
-        int lastRow=Model.Dates?1:1+(PageSize-1)%columns;
+        int items=PageSize;
+        if(Model.Dates&&columns>1){
+            // A group heading starts a new grid row. Count only the final
+            // group on the previous page, never all files in the directory.
+            var period=Catalog.Period(Catalog.Time(Model,order[start-1]));
+            items=1;
+            while(items<PageSize&&Catalog.Period(Catalog.Time(Model,order[start-1-items]))==period)items++;
+        }
+        int lastRow=1+(items-1)%columns;
         return order[start-lastRow+Math.Min(column,lastRow-1)];
     }
 
     internal bool NavigateFiles(Key key,ModifierKeys mods){
         if(Folded||(mods&~(ModifierKeys.Shift|ModifierKeys.Control))!=0)return false;
         bool toggle=key==Key.Space&&mods==ModifierKeys.Control;
-        if(!toggle&&key!=Key.Left&&key!=Key.Right&&key!=Key.Up&&key!=Key.Down&&
+        bool space=key==Key.Space&&(toggle||mods==ModifierKeys.None||mods==ModifierKeys.Shift);
+        if(!space&&key!=Key.Left&&key!=Key.Right&&key!=Key.Up&&key!=Key.Down&&
             key!=Key.Home&&key!=Key.End&&key!=Key.PageUp&&key!=Key.PageDown)return false;
         var order=CommandOrder();
         if(order.Length==0)return false;
-        PrefixOwner().filePrefix=null;
+        var owner=PrefixOwner();
+        // While typing "My Folder", let TextInput receive the separator.
+        if(space&&mods==ModifierKeys.None&&owner.InPrefix(CommandCursor,Environment.TickCount))return false;
+        owner.filePrefix=null;
         string cursor=CommandCursor;
         int index=Array.FindIndex(order,p=>Desk.Eq(p,cursor));
         string next;
@@ -101,7 +120,7 @@ internal sealed partial class Frame {
         else if(key==Key.End)next=order[order.Length-1];
         else if(index<0||!Loose&&index/PageSize!=page)
             next=order[Loose?0:Math.Min(page*PageSize,order.Length-1)];
-        else if(toggle)next=order[index];
+        else if(space)next=order[index];
         else next=DirectionTarget(order,index,key);
         if(next!=null)MoveCommandCursor(next,mods,toggle);
         return true;
@@ -111,6 +130,9 @@ internal sealed partial class Frame {
     // desktop columns. Each regular frame has its own buffer. No idle timer.
     string filePrefix,prefixDestination;
     int prefixTime;
+    bool InPrefix(string cursor,int timestamp){
+        return filePrefix!=null&&Desk.Eq(prefixDestination,cursor)&&unchecked((uint)(timestamp-prefixTime))<=1000u;
+    }
     Frame PrefixOwner(){
         return Loose&&Placed?Desk.IconFrames().FirstOrDefault(f=>!f.Placed)??this:this;
     }
@@ -126,8 +148,7 @@ internal sealed partial class Frame {
         if(Folded||String.IsNullOrEmpty(text)||text.Length>255||text.Any(Char.IsControl))return false;
         var owner=PrefixOwner();
         string cursor=CommandCursor;
-        bool recent=owner.filePrefix!=null&&Desk.Eq(owner.prefixDestination,cursor)&&
-            unchecked((uint)(timestamp-owner.prefixTime))<=1000u;
+        bool recent=owner.InPrefix(cursor,timestamp);
         if(!recent&&String.IsNullOrWhiteSpace(text))return false;
         var order=CommandOrder();
         if(order.Length==0)return false;

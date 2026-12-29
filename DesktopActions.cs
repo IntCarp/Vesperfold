@@ -79,6 +79,10 @@ internal sealed partial class DesktopActions : IDisposable
         catch (ArgumentException) { return false; }
         finally { if (element != null && Marshal.IsComObject(element)) Marshal.ReleaseComObject(element); }
     }
+    static bool BlankAt(Point point,ref bool? cached){
+        if(!cached.HasValue)cached=Blank(point);
+        return cached.Value;
+    }
 
     // Coordinates and timestamps are supplied by the message, not measured
     // after a potentially busy dispatcher or an accessibility query.
@@ -307,7 +311,7 @@ internal sealed partial class DesktopActions : IDisposable
         MousePacket packet;
         uint bytes=PacketSize;
         if (GetRawInputData(data,RID_INPUT,out packet,ref bytes,HeaderSize)!=PacketSize ||
-            packet.Header.Type!=0 || packet.Header.Size!=PacketSize) { gesture.Clear(); return; }
+            packet.Header.Type!=0 || packet.Header.Size!=PacketSize) { ResetGesture(); return; }
         int buttons=packet.Buttons;
         if (menuReceiver!=null)
         {
@@ -319,10 +323,12 @@ internal sealed partial class DesktopActions : IDisposable
         if ((!doubleClickRequested&&!blankInput) || (buttons!=0 && discardOlderInput && BeforeRouteChange(GetMessageTime()))) return;
         // The common motion-only path does not allocate, enumerate windows,
         // or dispatch more messages. A drag that returns to its start is invalid.
-        if (buttons==0 && !gesture.Held && !blankHeld) return;
+        if (buttons==0 && !gesture.Held && (!blankDrag.Held||blankDrag.Dragging||blankDrag.Released)) return;
         uint position=GetMessagePos();
         var point=new Point(unchecked((short)position),unchecked((short)(position>>16)));
-        if(blankInput)ObserveBlankInput(buttons,point);
+        bool? blank=null;
+        if(blankInput&&buttons==0x0400)ObserveBlankWheel(buttons,packet.ButtonData,point,ref blank);
+        if(blankInput)ObserveBlankInput(buttons,point,ref blank);
         if(!doubleClickRequested)return;
         if (buttons==0) { gesture.Move(point,dragX,dragY); return; }
 
@@ -334,7 +340,7 @@ internal sealed partial class DesktopActions : IDisposable
 
         int now=GetMessageTime(), epoch=generation;
         uint interval=GetDoubleClickTime();
-        if (!Blank(point)) { gesture.Clear(); return; }
+        if (!BlankAt(point,ref blank)) { gesture.Clear(); return; }
         IntPtr hit=blankTarget==null?Desktop:blankTarget(point.X,point.Y);
         if (!DoubleClickActive || epoch!=generation || hit==IntPtr.Zero) { gesture.Clear(); return; }
         if ((buttons&down)!=0)

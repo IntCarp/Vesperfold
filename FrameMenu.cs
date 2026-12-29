@@ -28,6 +28,7 @@ internal sealed partial class Frame {
             Cmd(menu,"新建整理框…",Desk.Add,40);
             if(Loose){
                 DesktopCreate(menu);
+                HistoryCommands(menu);
                 Art.Rule(menu);
                 LooseSort(menu);
                 Art.Rule(menu);
@@ -36,7 +37,7 @@ internal sealed partial class Frame {
                 Cmd(menu,"重命名…",()=>Editor.Rename(Model),37);
                 Cmd(menu,"外观设置…",()=>Editor.Show(Model),36);
                 AppearanceCommands(menu);
-                if(Model.Regular||Model.Map)DestinationCommands(menu);
+                if(Model.Regular||Model.Map){DestinationCommands(menu);HistoryCommands(menu);}
                 Art.Rule(menu);
                 ViewCommands(menu);
                 Art.Rule(menu);
@@ -60,10 +61,33 @@ internal sealed partial class Frame {
         return menu;
     }
 
+    void HistoryCommands(ItemsControl menu){
+        if(Folded||LocalFiles.Copying)return;
+        HistoryCommand(menu,false);
+        HistoryCommand(menu,true);
+    }
+    void HistoryCommand(ItemsControl menu,bool redo){
+        string label;
+        var action=Desk.RecallTip(redo,out label);
+        if(action==null)return;
+        Cmd(menu,label,delegate{
+            // Never apply a later step in place of the one named in this menu.
+            Desk.Post(()=>Desk.Guard(delegate{
+                string caption;
+                if(!IsVisible||Folded||Desk.Busy||!Desk.LiveSourcesAllowed||
+                    Desk.RecallTip(redo,out caption)!=action||LocalFiles.Copying)return;
+                if(!Desk.Testing){
+                    if(!NativeLayer.DesktopOrAppHasFocus())return;
+                    FocusFiles();
+                }
+                RecallCommand(redo);
+            }));
+        },redo?-1:29).InputGestureText=redo?"Ctrl+Y":"Ctrl+Z";
+    }
     static void DesktopCreate(ItemsControl menu){
         Cmd(menu,"文件夹映射…",()=>Desk.MapFolder(),31);
         var desktop=Cmd(menu,"桌面文件和文件夹",null,3);
-        LocalFiles.Append(desktop,new string[0],Desk.Dirs[0],Desk.Renamed,Desk.AfterFile);
+        LocalFiles.Append(desktop,new string[0],Desk.Dirs[0],Desk.Renamed,Desk.AfterFile,Desk.DesktopFileCommand);
         desktop.IsEnabled=desktop.HasItems;
     }
 
@@ -71,11 +95,13 @@ internal sealed partial class Frame {
         var target=Cmd(menu,"新建与粘贴",null,3);
         target.IsEnabled=!Model.Map||String.IsNullOrEmpty(Model.Error);
         target.ToolTip=Model.Map?Model.Source:"文件保存在个人桌面，会自动加入此整理框";
-        Cmd(target,"新建文件夹…",()=>ExecuteFileKey(FileAction.NewFolder),3);
-        Cmd(target,"新建文本文档…",()=>ExecuteFileKey(FileAction.NewText),9);
+        Cmd(target,"新建文件夹",()=>MenuFileCommand(FileAction.NewFolder,null),3).InputGestureText="Ctrl+Shift+N";
+        Cmd(target,"新建文本文档",()=>MenuFileCommand(FileAction.NewText,null),9).InputGestureText="Ctrl+Shift+T";
         Art.Rule(target);
-        Cmd(target,"粘贴…",()=>ExecuteFileKey(FileAction.Paste));
-        Cmd(target,"粘贴为快捷方式…",()=>ExecuteFileKey(FileAction.PasteLink));
+        var paste=Cmd(target,"粘贴…",()=>MenuFileCommand(FileAction.Paste,null));
+        var link=Cmd(target,"粘贴为快捷方式…",()=>MenuFileCommand(FileAction.PasteLink,null));
+        paste.InputGestureText="Ctrl+V";link.InputGestureText="Ctrl+Shift+V";
+        paste.IsEnabled=link.IsEnabled=Desk.Testing||LocalFiles.HasFileDrop();
     }
 
     static void DesktopCommands(ItemsControl menu){
@@ -90,7 +116,7 @@ internal sealed partial class Frame {
         bool single=files.Length==1;
         var dir=single&&!Desk.Special(file)?Catalog.DirectoryOf(file):null;
         MenuDesign.Caption(menu,single?Desk.Label(file):"已选择 "+files.Length+" 个项目",single?(dir==null?9:3):22);
-        if(single)Cmd(menu,"打开",()=>Desk.Open(file),30);
+        if(single)Cmd(menu,"打开",()=>Desk.Open(file),30).InputGestureText="Enter";
         var dest=Cmd(menu,"整理到…",null,22);
         Cmd(dest,"新整理框…",()=>Desk.AddWith(files),40);
         if(!Loose||Placed){
@@ -106,7 +132,8 @@ internal sealed partial class Frame {
         }
         if(files.All(Desk.Local)){
             var disk=Cmd(menu,"文件操作",null,3);
-            LocalFiles.Append(disk,files,Loose?Desk.Dirs[0]:Model.Map?Model.Source:null,Desk.Renamed,Desk.AfterFile);
+            LocalFiles.Append(disk,files,Loose?Desk.Dirs[0]:Model.Map?Model.Source:null,Desk.Renamed,Desk.AfterFile,
+                action=>MenuFileCommand(action,files));
         }
         if(dir!=null)Cmd(menu,"映射这个文件夹…",()=>Desk.MapFolder(dir),31);
         if(!Loose&&(Model.Frequent||Model.Recent)){
@@ -131,7 +158,7 @@ internal sealed partial class Frame {
     }
 
     void SelectAllCommand(ItemsControl menu){
-        Cmd(menu,"全选当前列表",SelectAllFiles,18);
+        Cmd(menu,"全选当前列表",SelectAllFiles,18).InputGestureText="Ctrl+A";
     }
 
     void LooseSort(ItemsControl menu){
@@ -180,7 +207,8 @@ internal sealed partial class Frame {
         if(Model.Map){
             if(Model.Error==""){
                 var d=Cmd(menu,"目录内新建或粘贴",null,3);
-                LocalFiles.Append(d,new string[0],Model.Source,Desk.Renamed,Desk.AfterFile);
+                LocalFiles.Append(d,new string[0],Model.Source,Desk.Renamed,Desk.AfterFile,
+                    action=>MenuFileCommand(action,null));
                 d.IsEnabled=d.HasItems;
             }
             Cmd(menu,"更换映射目录…",()=>Desk.MapFolder(null,Model),31);
@@ -252,7 +280,7 @@ internal sealed partial class Frame {
                 var files=Selection(file);
                 if(files.Length==0)return;
                 Action rename=files.Length==1&&!Desk.Special(file)?
-                    (Action)(()=>LocalFiles.Rename(file,Desk.Renamed,Desk.AfterFile)):null;
+                    (Action)(()=>BeginInlineRename(file)):null;
                 Action organize=delegate{
                     if(IsVisible&&!Desk.Closing&&visible.Any(p=>Desk.Eq(p,file)))MenuDismiss.Show(this,PositionedMenu(file,anchor));
                 };
@@ -275,7 +303,10 @@ internal static partial class Desk {
         Busy=true;
         try{
             ResetInput();owner.PauseHover();
-            shown=NativeFileMenu.Show(owner,files,rename==null?null:(Action)(()=>command=rename),()=>command=organize,screen);
+            Action<FileAction> transfer=files.All(Local)&&
+                (owner.Model==null||owner.Model.Regular||owner.Model.Map)?
+                (Action<FileAction>)(action=>command=()=>owner.MenuFileCommand(action,files)):null;
+            shown=NativeFileMenu.Show(owner,files,rename==null?null:(Action)(()=>command=rename),()=>command=organize,screen,transfer);
         }finally{
             Busy=false;
             ResetInput();

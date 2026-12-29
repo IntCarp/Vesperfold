@@ -72,6 +72,8 @@ internal sealed partial class Frame {
         Select(start,ModifierKeys.None);Select(end,key);
         return Selection(start);
     }
+    internal string[] DropSelection {get{return Selection();}}
+    internal void DropFocusLost(){CancelResultFocus();}
     internal byte BlankPixel(){
         UpdateLayout();
         int width=(int)Math.Ceiling(root.ActualWidth),height=(int)Math.Ceiling(root.ActualHeight);
@@ -81,10 +83,10 @@ internal sealed partial class Frame {
         image.CopyPixels(new Int32Rect((int)DropBlank.X,(int)DropBlank.Y,1,1),pixel,4,0);
         return pixel[3];
     }
-    internal DragDropEffects RouteDrop(RoutedEvent kind,IDataObject data,Point position,DragDropEffects allowed){
+    internal DragDropEffects RouteDrop(RoutedEvent kind,IDataObject data,Point position,DragDropEffects allowed,DragDropKeyStates keys=0){
         var node=InputHitTest(position) as UIElement??this;
         var local=TranslatePoint(position,node);
-        var args=(DragEventArgs)dragArgs.Invoke(new object[]{data,DragDropKeyStates.LeftMouseButton,allowed,node,local});
+        var args=(DragEventArgs)dragArgs.Invoke(new object[]{data,DragDropKeyStates.LeftMouseButton|keys,allowed,node,local});
         args.RoutedEvent=kind;
         node.RaiseEvent(args);
         if((args.GetPosition(this)-position).Length>.5)throw new InvalidOperationException("event point changed");
@@ -137,7 +139,7 @@ internal static partial class Desk {
         bool disposed;
         public TestDrag(Frame origin,params string[] paths){
             if(Busy||Dragging!=null||!origin.IsVisible)throw new InvalidOperationException("invalid drag origin");
-            from=origin;move=new IconDrag(paths,origin.Model);
+            from=origin;move=new IconDrag(paths,origin.Model,origin);
             if(!move.Alive)throw new InvalidOperationException("inactive drag");
             Busy=true;Dragging=move;
             DataObject=move.Payload();
@@ -200,6 +202,8 @@ internal static partial class Desk {
         var batch=SourceFrame.SelectedForDrop(c,a,ModifierKeys.Control);
         CheckDrop(batch.SequenceEqual(new[]{a,c}),"Ctrl selection retains displayed order");
         MoveCheck("multi-select to blank",SourceFrame,batch,TargetFrame,TargetFrame.DropBlank);
+        CheckDrop(TargetFrame.DropSelection.SequenceEqual(batch)&&TargetFrame.CommandCursor==a&&
+            SourceFrame.DropSelection.Length==0,"a successful move transfers selection and the keyboard cursor");
         CheckDrop(SourceFrame.Model.Items.SequenceEqual(new[]{b})&&target.Items.SequenceEqual(new[]{d,a,c})&&
             target.Locked&&target.X==PX(366)&&target.Y==PX(52)&&target.NoFill&&target.NoEdge,
             "locked transparent borderless target accepts items and keeps placement");
@@ -207,12 +211,16 @@ internal static partial class Desk {
         CheckDrop(original.SequenceEqual(Encode(Data))&&!HasUndo,"one undo restores complete pre-drag layout");
 
         MoveCheck("target title",SourceFrame,new[]{a},TargetFrame,TargetFrame.DropTitle);
+        CheckDrop(TargetFrame.DropSelection.SequenceEqual(new[]{a}),"title drop replaces a previous selection");
         CheckDrop(TargetFrame.Model.Items.SequenceEqual(new[]{d,a}),"title appends to expanded target");
         TargetFrame.Model.Fold=true;TargetFrame.Build();DisplayFixture();
         MoveCheck("collapsed target title",SourceFrame,new[]{b},TargetFrame,TargetFrame.DropTitle);
+        CheckDrop(!TargetFrame.DropSelection.Contains(b),"a folded destination does not receive a hidden selection");
         CheckDrop(TargetFrame.Model.Fold&&TargetFrame.Model.Items.SequenceEqual(new[]{d,a,b}),"folded target remains folded");
         TargetFrame.Model.Fold=false;TargetFrame.Build();DisplayFixture();
         MoveCheck("frame to left column",TargetFrame,new[]{a,b},LeftIcons,LeftIcons.DropItem(Computer,true),true);
+        CheckDrop(LeftIcons.DropSelection.SequenceEqual(new[]{a,b})&&LeftIcons.CommandCursor==a,
+            "a multi-file drop onto the desktop keeps the exact moved group selected");
         CheckDrop(Data.Loose.SequenceEqual(new[]{Bin,Computer,a,b,e}),"left column inserts after the intended row");
         MoveCheck("left column to frame",LeftIcons,new[]{e},SourceFrame,SourceFrame.DropItem(c,false),true);
         CheckDrop(SourceFrame.Model.Items.SequenceEqual(new[]{e,c}),"before a grid icon inserts at its visual position");
@@ -228,6 +236,8 @@ internal static partial class Desk {
         DropFixture();
         CheckDrop(SourceFrame.SelectedForDrop(a,c,ModifierKeys.Shift).SequenceEqual(new[]{a,b,c}),"Shift selection includes both endpoints");
         MoveCheck("same-grid reorder",SourceFrame,new[]{a},SourceFrame,SourceFrame.DropItem(b,true),true);
+        CheckDrop(SourceFrame.DropSelection.SequenceEqual(new[]{a})&&SourceFrame.CommandCursor==a,
+            "same-window reorder keeps only dragged items selected");
         CheckDrop(SourceFrame.Model.Items.SequenceEqual(new[]{b,a,c}),"grid after position accounts for removed source");
         var src=SourceFrame.Model;src.List=true;SourceFrame.Build();DisplayFixture();
         MoveCheck("same-list reorder",SourceFrame,new[]{c},SourceFrame,SourceFrame.DropItem(b,false),true);
@@ -259,12 +269,24 @@ internal static partial class Desk {
         TargetFrame.SearchForDrop(".txt");DisplayFixture();
         MoveCheck("drop beyond page one",SourceFrame,new[]{a},TargetFrame,new Point(17,17));
         CheckDrop(TargetFrame.DropInView(a,".txt"),"display the page that contains the newly dropped file");
+        CheckDrop(TargetFrame.DropSelection.SequenceEqual(new[]{a}),"new page selects the incoming item");
     }
     static void CheckCancelledDrops(){
         DropFixture();
         var from=SourceFrame;var to=TargetFrame;var point=to.DropBlank;
         string file=from.Model.Items[0];
         byte[] before=Encode(Data);
+        var batch=from.SelectedForDrop(file,from.Model.Items[2],ModifierKeys.Control);
+        using(var drag=new TestDrag(from,batch)){
+            drag.Escape();
+            CheckDrop(drag.Finish(DragDropEffects.None)==null&&from.DropSelection.SequenceEqual(batch),
+                "Escape keeps the original multi-selection intact");
+        }
+        using(var drag=new TestDrag(from,batch)){
+            var accepted=from.RouteDrop(DragDrop.DropEvent,drag.DataObject,from.DropItem(from.Model.Items[1],true),DropModes);
+            CheckDrop(accepted==DragDropEffects.Move&&drag.Finish(DragDropEffects.None)==null&&
+                from.DropSelection.SequenceEqual(batch),"a refused final OLE result does not erase same-window selection");
+        }
         CheckDrop(to.BlankPixel()==0,"transparent body starts at alpha zero");
         DataObject stale;
         using(var drag=new TestDrag(from,file)){
@@ -315,6 +337,56 @@ internal static partial class Desk {
         }
         CheckDrop(to.RouteDrop(DragDrop.DropEvent,stale,point,DropModes)==DragDropEffects.None&&
             !HasUndo&&before.SequenceEqual(Encode(Data)),"no active session accepts stale private payloads");
+        using(var drag=new TestDrag(from,file)){
+            var action=drag.Finish(to.RouteDrop(DragDrop.DropEvent,drag.DataObject,point,DropModes));
+            var newer=to.Model.Items[0];
+            to.SelectedForDrop(newer,newer,ModifierKeys.None);
+            action();DisplayFixture();
+            CheckDrop(to.Model.Items.Contains(file)&&to.DropSelection.SequenceEqual(new[]{newer}),
+                "a fresh selection made before the deferred commit wins");
+        }
+        DropFixture();from=SourceFrame;to=TargetFrame;
+        using(var drag=new TestDrag(from,file)){
+            var action=drag.Finish(to.RouteDrop(DragDrop.DropEvent,drag.DataObject,to.DropBlank,DropModes));
+            from.DropFocusLost();action();DisplayFixture();
+            CheckDrop(to.Model.Items.Contains(file)&&to.DropSelection.Length==0,
+                "losing focus before the deferred commit suppresses the automatic selection");
+        }
+    }
+
+    static void CheckPositionedSelection(){
+        DropFixture();
+        string a=SamplePath("a.txt"),c=SamplePath("c.txt");
+        var moved=SourceFrame.SelectedForDrop(a,c,ModifierKeys.Control);
+        var screen=System.Windows.Forms.Screen.PrimaryScreen.WorkingArea;
+        using(var drag=new TestDrag(SourceFrame,moved)){
+            var move=Dragging;
+            Action commit;
+            using(var pad=DesktopDrop.Preview(screen,move.DesktopMatch,move.AcceptDesktop)){
+                var result=pad.Probe(drag.DataObject,DropModes,screen.Left+screen.Width*2/3,
+                    screen.Top+screen.Height*2/3,true);
+                commit=drag.Finish(result);
+            }
+            CheckDrop(commit!=null&&SourceFrame.DropSelection.SequenceEqual(moved),
+                "desktop placement keeps its multi-selection until the deferred move");
+            commit();DisplayFixture();
+        }
+        CheckDrop(LeftIcons.DropSelection.SequenceEqual(moved)&&LeftIcons.CommandCursor==a&&
+            windows.Any(w=>w.Placed),"new desktop columns inherit the exact dragged group and cursor");
+        var placed=windows.First(w=>w.Placed&&w.Positioned.Slots.Contains(a));
+        MoveCheck("placed column to regular frame",placed,moved,TargetFrame,TargetFrame.DropTitle);
+        CheckDrop(!windows.Contains(placed)&&TargetFrame.DropSelection.SequenceEqual(moved)&&
+            TargetFrame.CommandCursor==a,"selection survives closing the last floating source column");
+        PlaceOnDesktop(moved,screen.Left+screen.Width*2/3,screen.Top+screen.Height*2/3);
+        DisplayFixture();
+        placed=windows.First(w=>w.Placed&&w.Positioned.Slots.Contains(a));
+        placed.SelectedForDrop(a,c,ModifierKeys.Control);
+        using(var drag=new TestDrag(placed,moved)){
+            var commit=drag.Finish(TargetFrame.RouteDrop(DragDrop.DropEvent,drag.DataObject,TargetFrame.DropTitle,DropModes));
+            placed.DropFocusLost();commit();DisplayFixture();
+            CheckDrop(!windows.Contains(placed)&&moved.All(TargetFrame.Model.Items.Contains)&&TargetFrame.DropSelection.Length==0,
+                "switching away before the last source column closes suppresses automatic selection");
+        }
     }
 
     static void CheckSpecialTargets(){
@@ -382,11 +454,46 @@ internal static partial class Desk {
         FrameDropCheck.Pump();
         CheckDrop(undo.Count==1&&dest.Model.Items.Last()==sample&&All().Count(p=>Eq(p,sample))==1,
             "foreign file adds exactly one virtual reference");
+        CheckDrop(dest.DropSelection.SequenceEqual(new[]{sample})&&!dest.IsActive,
+            "Explorer import selects the reference without activating a window");
         Undo();DisplayFixture();
         CheckDrop(before.SequenceEqual(Encode(Data)),"undo of external reference retains original layout");
     }
+    static void CheckModifiers(){
+        DropFixture();
+        var from=SourceFrame;var to=TargetFrame;
+        var path=SamplePath("a.txt");
+        var point=to.DropBlank;
+        var ctrl=DragDropKeyStates.ControlKey;
+        var link=ctrl|DragDropKeyStates.ShiftKey;
+        using(var drag=new TestDrag(from,path)){
+            var data=drag.DataObject;
+            CheckDrop(to.RouteDrop(DragDrop.DragEnterEvent,data,point,DropModes)==DragDropEffects.Move,
+                "ordinary internal assignment is a layout move");
+            CheckDrop(to.RouteDrop(DragDrop.DragOverEvent,data,point,DropModes,ctrl)==DragDropEffects.Copy,
+                "Ctrl changes the feedback to copy during a drag");
+            CheckDrop(to.RouteDrop(DragDrop.DragOverEvent,data,point,DropModes,link)==DragDropEffects.Link,
+                "Ctrl+Shift changes the feedback to shortcut");
+            CheckDrop(to.RouteDrop(DragDrop.DragOverEvent,data,point,DragDropEffects.Move,ctrl)==DragDropEffects.None,
+                "unsupported copy does not silently become a move");
+            CheckDrop(to.RouteDrop(DragDrop.DragOverEvent,data,point,DropModes)==DragDropEffects.Move,
+                "releasing Ctrl restores a normal move");
+            CheckDrop(to.RouteDrop(DragDrop.DropEvent,data,point,DropModes,link)==DragDropEffects.Link&&
+                !data.GetDataPresent(DataFormats.FileDrop,false)&&drag.Finish(DragDropEffects.Move)==null,
+                "mismatched final effect cannot create a disk item or export the source");
+        }
+        using(var drag=new TestDrag(LeftIcons,Bin)){
+            CheckDrop(to.RouteDrop(DragDrop.DragEnterEvent,drag.DataObject,point,DropModes,ctrl)==DragDropEffects.None,
+                "a virtual system icon cannot be copied as a disk file");
+        }
+        using(var drag=new TestDrag(from,path)){
+            CheckDrop(to.RouteDrop(DragDrop.DropEvent,drag.DataObject,point,DropModes,ctrl)==DragDropEffects.Copy&&
+                drag.Finish(DragDropEffects.None)==null&&from.Model.Items.Contains(path)&&!to.Model.Items.Contains(path),
+                "cancelled copy leaves the original in place");
+        }
+    }
     internal static void CheckFrameDrops(string sample){
         if(!Testing||Application.Current==null||Actions!=null)throw new InvalidOperationException("isolated mode required");
-        CheckInternalDrops();CheckCancelledDrops();CheckSpecialTargets();CheckExternalDrops(sample);
+        CheckInternalDrops();CheckCancelledDrops();CheckPositionedSelection();CheckSpecialTargets();CheckModifiers();CheckExternalDrops(sample);
     }
 }

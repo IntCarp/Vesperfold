@@ -146,14 +146,20 @@ internal static partial class NativeFileMenu
                 GetMenuString(handle,Organize,text,text.Capacity,0)>0 && text.ToString()==Extra,
                 label+" single trailing organizer entry");
             int extra=0;
-            bool foundRename=false;
+            bool foundRename=false,foundCut=false,foundCopy=false;
             for (int i=0;i<rows;i++)
             {
                 uint id=GetMenuItemID(handle,i);
                 if (id==Organize) extra++;
                 if (rename && !foundRename && session.IsRename(id)) foundRename=true;
+                if (rename && session.ShellId(id)){
+                    string verb=session.CommandVerb(id);
+                    foundCut|=verb=="cut";
+                    foundCopy|=verb=="copy";
+                }
             }
             Check(extra==1 && (!rename || foundRename),label+" canonical rename lookup and unique app ID");
+            if (rename)Check(foundCut&&foundCopy,label+" canonical Shell cut and copy commands");
             bool handled=false;
             session.Message(IntPtr.Zero,InitPopup,handle,IntPtr.Zero,ref handled);
             Check(!handled && !session.Tracking,label+" no idle menu dispatch");

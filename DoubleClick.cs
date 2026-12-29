@@ -87,32 +87,43 @@ internal sealed partial class Frame {
     int marginX,marginY,gestureDragX,gestureDragY;
     uint clickTime;
     bool HeaderPending {get{return singleHeader!=null&&singleHeader.IsEnabled;}}
+    enum TileAction {None,Open,Properties}
     string lastFile;
     int lastFileTime;
+    TileAction lastFileAction;
 
     bool SameFile(string path,int clicksOnWindow,int time){
         return clicksOnWindow==2&&Desk.Eq(lastFile,path)&&
             unchecked((uint)(time-lastFileTime))<=(uint)Forms.SystemInformation.DoubleClickTime;
     }
 
-    // A second press may be the start of a drag. Open only after a clean
-    // release on the same tile. Keep the state inline in the tile's handlers.
+    // A second press may be the start of a drag. Both clicks must finish
+    // on the same tile with the same modifiers before invoking a command.
     struct TilePress {
         Point start;
         int stamp;
-        bool held,plain,second,group;
+        bool held,second,group;
+        TileAction action;
+        ModifierKeys deferredSelection;
         const double DragDistanceSquared=6*6;
         public bool Held {get{return held;}}
 
+        static TileAction Intent(ModifierKeys mods){
+            return mods==ModifierKeys.None?TileAction.Open:
+                mods==ModifierKeys.Alt?TileAction.Properties:TileAction.None;
+        }
         public bool Down(Frame frame,string file,Point at,ModifierKeys mods,int count,int time,bool dismissed){
             start=at;stamp=time;
-            plain=!dismissed&&mods==ModifierKeys.None;
-            second=plain&&frame.SameFile(file,count,time);
+            action=dismissed?TileAction.None:Intent(mods);
+            second=action!=TileAction.None&&frame.lastFileAction==action&&frame.SameFile(file,count,time);
             frame.lastFile=null;
-            // Alt requests export to Explorer and should keep a multi-selection.
-            group=(mods==ModifierKeys.None||mods==ModifierKeys.Alt)&&
-                frame.selected.Contains(file)&&frame.MultipleSelected;
-            if(!group)frame.Select(file,mods);
+            bool selected=frame.selected.Contains(file);
+            // Keep the full drag source until a clean release distinguishes
+            // a Ctrl click from a copy or shortcut drag.
+            bool defer=selected&&(mods==ModifierKeys.Control||mods==(ModifierKeys.Control|ModifierKeys.Shift));
+            deferredSelection=defer&&!dismissed?mods:ModifierKeys.None;
+            group=selected&&(mods==ModifierKeys.None||mods==ModifierKeys.Alt)&&frame.MultipleSelected;
+            if(!group&&!defer)frame.Select(file,mods);
             held=frame.selected.Contains(file);
             return held;
         }
@@ -121,14 +132,20 @@ internal sealed partial class Frame {
             if(!held||(at-start).LengthSquared<=DragDistanceSquared)return false;
             held=false;return true;
         }
-        public bool Up(Frame frame,string file,Point at,ModifierKeys mods,bool inside){
-            bool click=held&&plain&&inside&&mods==ModifierKeys.None&&(at-start).LengthSquared<=DragDistanceSquared;
+        public TileAction Up(Frame frame,string file,Point at,ModifierKeys mods,bool inside){
+            bool click=held&&inside&&(at-start).LengthSquared<=DragDistanceSquared;
             held=false;
-            if(!click)return false;
-            if(second)return true;
-            frame.lastFile=file;frame.lastFileTime=stamp;
-            if(group)frame.Select(file,ModifierKeys.None);
-            return false;
+            if(!click)return TileAction.None;
+            if(deferredSelection!=ModifierKeys.None){
+                if(frame.selected.Contains(file))frame.Select(file,deferredSelection);
+                return TileAction.None;
+            }
+            if(action==TileAction.None||Intent(mods)!=action||action==TileAction.Properties&&!Desk.Local(file))
+                return TileAction.None;
+            if(second)return action;
+            frame.lastFile=file;frame.lastFileTime=stamp;frame.lastFileAction=action;
+            if(group&&action==TileAction.Open)frame.Select(file,ModifierKeys.None);
+            return TileAction.None;
         }
     }
 

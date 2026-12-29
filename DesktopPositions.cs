@@ -267,7 +267,7 @@ internal static partial class Desk {
         var from=Data.Spots.FirstOrDefault(p=>Eq(p.File,source));
         var to=Data.Spots.FirstOrDefault(p=>Eq(p.File,hit));
         if(from==null||to==null)return false;
-        Snapshot();
+        SnapshotIcons();
         // Keep allocation order and anchors intact even when a monitor was
         // removed or a frame temporarily obstructs one of the saved cells.
         var original=to.File;to.File=from.File;from.File=original;
@@ -295,7 +295,7 @@ internal static partial class Desk {
     }
     internal static void GatherIcons(){
         if(Data.Spots.Count==0&&Data.LeftGaps.Count==0)return;
-        Snapshot();Data.Spots.Clear();Data.LeftGaps.Clear();Data.PreviousLeft=null;Refresh();Hub.Reload();
+        SnapshotIcons();Data.Spots.Clear();Data.LeftGaps.Clear();Data.PreviousLeft=null;Refresh();Hub.Reload();
     }
 }
 

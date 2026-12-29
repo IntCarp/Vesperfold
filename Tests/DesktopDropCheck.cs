@@ -9,6 +9,7 @@ using Forms=System.Windows.Forms;
 using ComData=System.Runtime.InteropServices.ComTypes.IDataObject;
 using Rectangle=System.Drawing.Rectangle;
 using Effects=System.Windows.DragDropEffects;
+using Keys=System.Windows.DragDropKeyStates;
 
 // The test entry point never calls the application's Main, Open, DoDragDrop
 // or Show. Only our own hidden HWNDs and in-memory IDropTargets are exercised.
@@ -63,23 +64,23 @@ internal static class DesktopDropCheck
             return Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(table,slot*IntPtr.Size),signature);
         }
         static long Point(int x,int y) { return ((long)y<<32)|(uint)x; }
-        public Effects Send(object payload,bool release,int dx=8,int dy=8)
+        public Effects Send(object payload,bool release,int dx=8,int dy=8,Keys keys=Keys.None,Effects allowed=All)
         {
             var fn=(Transfer)Method(release?6:3,typeof(Transfer));
-            int effect=(int)All;
+            int effect=(int)allowed;
             IntPtr data=Marshal.GetComInterfaceForObject(payload,typeof(ComData));
             try
             {
-                Marshal.ThrowExceptionForHR(fn(target,data,release?0:1,Point(X+dx,Y+dy),ref effect));
+                Marshal.ThrowExceptionForHR(fn(target,data,(int)keys|(release?0:1),Point(X+dx,Y+dy),ref effect));
                 return (Effects)effect;
             }
             finally { Marshal.Release(data); }
         }
-        public Effects Hover(int dx,int dy)
+        public Effects Hover(int dx,int dy,Keys keys=Keys.None,Effects allowed=All)
         {
-            int effect=(int)All;
+            int effect=(int)allowed;
             var fn=(Over)Method(4,typeof(Over));
-            Marshal.ThrowExceptionForHR(fn(target,1,Point(X+dx,Y+dy),ref effect));
+            Marshal.ThrowExceptionForHR(fn(target,1|(int)keys,Point(X+dx,Y+dy),ref effect));
             return (Effects)effect;
         }
         public void Cancel() { Marshal.ThrowExceptionForHR(((Leave)Method(5,typeof(Leave)))(target)); }
@@ -133,6 +134,92 @@ internal static class DesktopDropCheck
                     Check(sink.Send(data,true,37,69)==Effects.Move && calls==1 && lastX==X+37 && lastY==Y+69,
                           "only Drop records signed screen pixels");
                     Check(sink.Send(data,true)==0 && calls==1,"native callback is one-shot");
+                }
+            });
+        }
+    }
+
+    static void TestModifiers()
+    {
+        const Keys ctrl=Keys.ControlKey,link=Keys.ControlKey|Keys.ShiftKey;
+        var drag=NewDrag();
+        var data=drag.Payload();
+        var bad=NewDrag().Payload();
+        int reads=0,drops=0;
+        Keys current=Keys.None,committed=Keys.None;
+        Action<Keys> update=keys=>current=keys;
+        Action<int,int> landed=(x,y)=>{drops++;committed=current;};
+        Func<IDataObject,Effects,Effects> choose=(payload,allowed)=>{
+            reads++;
+            if (!drag.Matches(payload)) return Effects.None;
+            return current==link ? Effects.Link : current==ctrl ? Effects.Copy : Effects.Move;
+        };
+        using (var preview=DesktopDrop.Preview(Area,choose,landed,update))
+        {
+            Check(preview.Probe(data,All,X,Y,false,ctrl|Keys.LeftMouseButton)==Effects.Copy && current==ctrl,
+                  "probe delivers Ctrl without mouse-button bits");
+            Check(preview.Probe(data,Effects.Copy|Effects.Link,X,Y,false)==0 && drops==0,
+                  "modifier callback cannot add Move to an export");
+            Check(preview.Probe(data,All,X,Y,true,link)==Effects.Link && drops==1 && committed==link,
+                  "probe drop sees the final Ctrl+Shift state");
+        }
+        drops=reads=0;
+        using (var test=DesktopDrop.Preview(Area,choose,landed,update))
+        {
+            test.WithHiddenReceiver(delegate(object surface)
+            {
+                using (var sink=new Receiver(surface))
+                {
+                    Check(sink.Send(data,false,keys:ctrl)==Effects.Copy && current==ctrl && reads==1,
+                          "native DragEnter requests a copy while Ctrl is held");
+                    for (int i=0;i<64;i++)
+                        if (sink.Hover(i,30,ctrl)!=Effects.Copy) throw new InvalidOperationException("lost copy cursor");
+                    Check(reads==1 && drops==0,"unchanged modifiers do not reread the drag payload");
+                    Check(sink.Hover(30,12,link)==Effects.Link && current==link && reads==2,
+                          "pressing Shift during Ctrl+drag updates the shortcut cursor");
+                    Check(sink.Hover(32,12)==Effects.Move && current==Keys.None && reads==3,
+                          "releasing modifiers restores the move cursor");
+                    sink.Cancel();
+                    Check(sink.Hover(30,12,ctrl)==0 && sink.Send(data,true,keys:link)==0 && drops==0 && reads==3,
+                          "leaving clears the cached payload before any modifier changes");
+                    Check(sink.Send(bad,false)==0 && sink.Send(data,true,keys:ctrl)==0 && drops==0,
+                          "modifier change cannot substitute a valid payload after a rejected token");
+                    Check(sink.Send(data,false,keys:ctrl)==Effects.Copy && sink.Send(bad,true,keys:link)==0 && drops==0,
+                          "final payload is revalidated after a modifier change");
+                    Check(sink.Send(data,false,keys:ctrl,allowed:Effects.Copy)==Effects.Copy &&
+                          sink.Hover(8,8)==0 && sink.Send(data,true)==0 && drops==0,
+                          "a later broad effect mask cannot turn a copy-only source into Move");
+                    Check(sink.Send(data,false,keys:link,allowed:Effects.Copy)==0 &&
+                          sink.Hover(8,8,ctrl)==Effects.Copy && drops==0,
+                          "an unsupported shortcut recovers when Shift is released");
+                    sink.Cancel();
+                    Check(sink.Send(data,false)==Effects.Move && sink.Send(data,true,keys:link)==Effects.Link &&
+                          committed==link && drops==1,"Drop uses Ctrl+Shift even without a final DragOver");
+                }
+            });
+        }
+        // Exercise the private drag token and the production modifier
+        // callback together. Never execute the deferred disk operation.
+        var path=System.IO.Path.Combine(System.IO.Path.GetTempPath(),"Vesperfold.Mock","sample.txt");
+        var file=new IconDrag(new[]{path},null);
+        var local=file.Payload();
+        using (var preview=DesktopDrop.Preview(Area,file.DesktopMatch,file.AcceptDesktop,file.SetModifiers))
+        {
+            Check(preview.Probe(local,All,X,Y,false,ctrl)==Effects.Copy &&
+                  preview.Probe(local,All,X,Y,true,link)==Effects.Link &&
+                  file.Finish(Effects.Copy,null)==null && !local.GetDataPresent(DataFormats.FileDrop,true),
+                  "private shortcut intent rejects a mismatched copy result and never exports CF_HDROP");
+        }
+        using (var test=DesktopDrop.Preview(Area,drag.DesktopMatch,drag.AcceptDesktop,drag.SetModifiers))
+        {
+            test.WithHiddenReceiver(delegate(object surface)
+            {
+                using (var sink=new Receiver(surface))
+                {
+                    Check(sink.Send(data,false,keys:ctrl)==0 && sink.Hover(10,10,link)==0,
+                          "system icons reject copy and shortcut requests");
+                    Check(sink.Send(data,true)==Effects.Move && drag.Finish(Effects.Move,null)!=null,
+                          "a modifier release at Drop restores a valid private system-icon move");
                 }
             });
         }
@@ -196,6 +283,7 @@ internal static class DesktopDropCheck
             Desk.Data.Loose.Add(Desk.Computer);
             Check(IntPtr.Size==8 && Forms.Application.OleRequired()==System.Threading.ApartmentState.STA,"x64 OLE STA");
             TestNative();
+            TestModifiers();
             TestWpf();
             Check(!NativeLayer.DropActive && Desk.Testing,"no live desktop session opened");
             Console.WriteLine("COMPLETE "+count);

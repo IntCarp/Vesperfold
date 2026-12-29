@@ -163,10 +163,18 @@ internal sealed partial class Frame:Window {
             root.Children.Add(grip);grip.Opacity=.48;
         }
         PreviewMouseWheel+=(s,e)=>{
+            if(Keyboard.Modifiers==ModifierKeys.Control){
+                Desk.Guard(()=>ZoomFromPointer(e.Delta));
+                e.Handled=true;return;
+            }
             var next=viewer.VerticalOffset-Math.Sign(e.Delta)*Row*(ListMode?2:1);
             viewer.ScrollToVerticalOffset(next);e.Handled=true;
         };
-        MouseRightButtonUp+=(s,e)=>{if(FrameSearching&&frameQuery.IsMouseOver)return;if(!e.Handled)ShowMenu(null);e.Handled=true;};
+        MouseRightButtonUp+=(s,e)=>{
+            if((FrameSearching&&frameQuery.IsMouseOver)||(EditingName&&renameSurface.IsMouseOver))return;
+            if(!e.Handled)ShowMenu(null);e.Handled=true;
+        };
+        SetupInlineRename();
         WatchGestures();
         SetupFileKeys();
         MouseMove+=Track;MouseLeftButtonUp+=Finish;LostMouseCapture+=delegate{if(tracking)AbortTracking();};
@@ -181,7 +189,7 @@ internal sealed partial class Frame:Window {
         counter=Art.Put(header,new Border{CornerRadius=new CornerRadius(6),Padding=new Thickness(6,1,6,1),VerticalAlignment=VerticalAlignment.Center,MinWidth=23,Height=19,Margin=new Thickness(3,0,5,0)},2);
         badge=Text("",11.5);badge.FontFamily=new FontFamily("Segoe UI");badge.FontWeight=FontWeights.SemiBold;counter.Child=badge;
         search=Art.Put(header,Art.Flat(15,"在此框内搜索",()=>Desk.Guard(ToggleFrameSearch),Art.Ink,24),3);
-        PreviewKeyDown+=FrameSearchKey;
+        PreviewKeyDown+=(s,e)=>{if(!EditingName)FrameSearchKey(s,e);};
         extras=Art.Put(header,Art.Flat(14,"整理框菜单",()=>ShowMenu(null),Art.Ink,24),4);
         chevron=Art.Put(header,Art.Flat(12,"展开",Toggle,Art.Ink,24),5);
         header.MouseLeftButtonDown+=(s,e)=>{Start(e,false);e.Handled=true;};
@@ -402,6 +410,11 @@ internal sealed partial class Frame:Window {
     }
     void PaintTile(Border b){
         var file=b.Tag as string;if(file==null)return;
+        // Explorer fades the icon only. The label, focus border and editing
+        // affordances should remain readable on both light and dark wallpapers.
+        var content=b.Child as Grid;
+        if(content!=null&&content.Children.Count>0&&content.Children[0] is Grid)
+            content.Children[0].Opacity=CutMarked(file) ? 0.48 : 1;
         bool marked=selected.Contains(file);
         b.Background=marked?Art.Tint(Accent,70):b.IsMouseOver?Tone(LightGlass?18:34,!LightGlass):ClearPanel?Brushes.Transparent:Tone(1);
         b.BorderBrush=showFocus&&Desk.Eq(file,fileCursor)?Art.Solid(Accent):
@@ -413,7 +426,6 @@ internal sealed partial class Frame:Window {
         bool list=ListMode;
         var tile=new Border{Tag=p,CornerRadius=new CornerRadius(list?7:10),BorderThickness=new Thickness(Desk.Dip(1)),
             Padding=list?new Thickness(4,0,4,0):new Thickness(1,0,1,0)};
-        PaintTile(tile);
         var content=new Grid();tile.Child=content;
         double side=Picture;
         var icon=new Grid{Width=side,Height=side,HorizontalAlignment=list?HorizontalAlignment.Left:HorizontalAlignment.Center,
@@ -428,6 +440,7 @@ internal sealed partial class Frame:Window {
             icon.Children.Add(arrow);
         }
         content.Children.Add(icon);
+        PaintTile(tile);
         bool pin=!Loose&&Model.Frequent&&Activity.Pinned(p);
         var txt=Text(Desk.Display(p),list?12.3:Loose?12.2:11.6,true);
         // Software rendering is inexpensive when static. Cache glyphs and their
@@ -450,26 +463,31 @@ internal sealed partial class Frame:Window {
         tile.MouseEnter+=delegate{PaintTile(tile);};
         tile.MouseLeave+=delegate{PaintTile(tile);};
         var press=new TilePress();
+        bool editLabel=false;
         tile.MouseLeftButtonDown+=(sender,e)=>{
             e.Handled=true;
+            editLabel=!MenuDismiss.DismissedBy(e)&&CanRenameLabel(p,Keyboard.Modifiers,e.ClickCount)&&
+                new Rect(txt.RenderSize).Contains(e.GetPosition(txt));
             if(!MenuDismiss.DismissedBy(e))FocusFiles();
             if(press.Down(this,p,e.GetPosition(this),Keyboard.Modifiers,e.ClickCount,e.Timestamp,MenuDismiss.DismissedBy(e))&&
                 !tile.CaptureMouse())press.Cancel();
         };
         tile.MouseLeftButtonUp+=(sender,e)=>{
             e.Handled=true;
-            bool open=press.Up(this,p,e.GetPosition(this),Keyboard.Modifiers,
+            bool rename=editLabel&&press.Held&&tile.IsMouseCaptured&&new Rect(txt.RenderSize).Contains(e.GetPosition(txt));
+            var action=press.Up(this,p,e.GetPosition(this),Keyboard.Modifiers,
                 tile.IsMouseCaptured&&new Rect(tile.RenderSize).Contains(e.GetPosition(tile)));
             if(tile.IsMouseCaptured)tile.ReleaseMouseCapture();
-            if(open){ClearFiles();Desk.Open(p);}
+            if(action==TileAction.Open){ClearFiles();Desk.Open(p);}
+            else if(action==TileAction.Properties)Desk.Guard(()=>ExecuteFileKey(FileAction.Properties,new[]{p}));
+            else if(rename&&Desk.Eq(lastFile,p))DelayRename(p);
         };
         tile.LostMouseCapture+=delegate{press.Cancel();};
         tile.MouseMove+=(sender,e)=>{
             if(press.Held&&e.LeftButton==MouseButtonState.Pressed&&press.StartDrag(e.GetPosition(this))){
                 tile.ReleaseMouseCapture();
                 var files=Selection(p);
-                try{Desk.Guard(()=>Desk.Drag(tile,files,Model,Placed));}
-                finally{ClearFiles();}
+                Desk.Guard(()=>Desk.Drag(tile,files,Model,Placed));
             }
         };
         tile.MouseRightButtonUp+=(sender,e)=>{e.Handled=true;FocusFiles();if(!selected.Contains(p))Select(p,ModifierKeys.None);ShowMenu(p);};

@@ -16,13 +16,27 @@ internal sealed class IconDrag {
     readonly string[] paths;
     readonly string token=Guid.NewGuid().ToString("N");
     readonly bool localFiles;
+    readonly Func<Box,Action<string[]>> prepareSelection;
     bool stopped,finished,committed;
     internal bool Exporting;
+    DragDropKeyStates modifiers;
+    DragDropEffects required;
     Action pending;
-    internal IconDrag(string[] files,Box from){
+    internal void SetModifiers(DragDropKeyStates keys){
+        modifiers=keys&(DragDropKeyStates.ControlKey|DragDropKeyStates.ShiftKey);
+    }
+    // Modifier gestures duplicate disk items only in ordinary views. A
+    // mapped folder retains its separate, confirmed copy operation.
+    DragDropEffects DuplicateMode(Box target){
+        if((modifiers&DragDropKeyStates.ControlKey)==0||target!=null&&!target.Regular)
+            return DragDropEffects.None;
+        return (modifiers&DragDropKeyStates.ShiftKey)!=0?DragDropEffects.Link:DragDropEffects.Copy;
+    }
+    internal IconDrag(string[] files,Box from,Frame origin=null){
         layout=Desk.Data;source=from;
         paths=files.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         localFiles=paths.All(Desk.Local);
+        if(origin!=null)prepareSelection=origin.TrackDropSelection(true);
     }
     internal DataObject Payload(){
         var data=new DataObject();
@@ -67,33 +81,67 @@ internal sealed class IconDrag {
     }
     internal DragDropEffects Match(IDataObject data,DragDropEffects allowed,Box target){
         if(!Matches(data)||!Destination(paths,target))return DragDropEffects.None;
+        var duplicate=DuplicateMode(target);
+        if(duplicate!=DragDropEffects.None)return localFiles?duplicate&allowed:DragDropEffects.None;
         return Allowed(allowed,target,true);
     }
     internal DragDropEffects DesktopMatch(IDataObject data,DragDropEffects allowed){return Match(data,allowed,null);}
     internal void AcceptDesktop(int x,int y){
         if(finished||pending!=null||!Alive||!Desk.Data.Managed)return;
+        required=DuplicateMode(null);
         pending=delegate{
             if(!Desk.Data.Managed||(!Desk.Testing&&!NativeLayer.BareDesktop(x,y)))return;
+            var selectDrop=prepareSelection==null?null:prepareSelection(null);
+            if(required!=DragDropEffects.None){
+                Duplicate(null,null,false,new Point(x,y),selectDrop);return;
+            }
             Desk.PlaceOnDesktop(paths,x,y);
+            if(selectDrop!=null)selectDrop(paths);
         };
     }
     internal void AcceptFrame(Box target,string hit,bool after,Point? floating=null){
         if(finished||pending!=null||!Alive||!Destination(paths,target))return;
+        required=DuplicateMode(target);
         pending=delegate{
             if(!Destination(paths,target))return;
             if(source==target&&target!=null&&!target.Regular)return;
+            if(required!=DragDropEffects.None){
+                Duplicate(target,hit,after,floating,prepareSelection==null?null:prepareSelection(target));return;
+            }
+            if(target==null&&floating.HasValue&&hit!=null&&
+                (paths.Contains(hit,StringComparer.OrdinalIgnoreCase)||!layout.Spots.Any(s=>Desk.Eq(s.File,hit))))return;
+            var selectDrop=prepareSelection==null?null:prepareSelection(target);
             if(target==null&&floating.HasValue){
-                if(hit!=null&&(paths.Contains(hit,StringComparer.OrdinalIgnoreCase)||!layout.Spots.Any(s=>Desk.Eq(s.File,hit))))return;
-                if(source==null&&hit!=null&&paths.Length==1&&Desk.SwapDesktopIcons(paths[0],hit))return;
-                Desk.PlaceOnDesktop(paths,(int)floating.Value.X,(int)floating.Value.Y);
+                if(!(source==null&&hit!=null&&paths.Length==1&&Desk.SwapDesktopIcons(paths[0],hit)))
+                    Desk.PlaceOnDesktop(paths,(int)floating.Value.X,(int)floating.Value.Y);
             }
             else Desk.DropAt(paths,target,hit,after);
+            if(selectDrop!=null)selectDrop(paths);
         };
+    }
+    void Duplicate(Box target,string hit,bool after,Point? floating,Action<string[]> selectDrop){
+        if(!localFiles||!Current()||!Destination(paths,target))return;
+        string desktop=Desk.Dirs[0];
+        LocalFiles.DuplicateDrop(paths,desktop,required==DragDropEffects.Link,delegate(string[] results){
+            if(Desk.Closing||Desk.Data!=layout||!Destination(results,target))return;
+            var list=target==null?layout.Loose:target.Items;
+            int at=hit==null?-1:list.FindIndex(p=>Desk.Eq(p,hit));
+            if(at>=0&&after)at++;
+            System.Drawing.Point? point=null;
+            if(target==null&&floating.HasValue)
+                point=new System.Drawing.Point((int)floating.Value.X,(int)floating.Value.Y);
+            // File creation is a disk operation. Do not offer a layout-only
+            // Ctrl+Z that leaves the user thinking the new file was removed.
+            Desk.EndFileHistory();
+            Desk.Place(results,target,at,false,point,true);
+            if(selectDrop!=null)selectDrop(results);
+        });
     }
     internal Action Finish(DragDropEffects result,Action shortcut){
         if(finished)return null;
         finished=true;
         if((result&(DragDropEffects.Copy|DragDropEffects.Link|DragDropEffects.Move))==0||!Alive)return null;
+        if(required!=DragDropEffects.None&&(result&required)==0)return null;
         var work=pending??shortcut;
         if(work==null||pending!=null&&shortcut!=null)return null;
         return delegate{if(committed||!Current())return;committed=true;work();};
@@ -110,9 +158,12 @@ internal sealed class IconDrag {
 
 internal static partial class Desk {
     internal static IconDrag Dragging;
+    internal static Frame DropReceiver(Box target){
+        return windows.FirstOrDefault(f=>f.Model==target&&!f.Placed);
+    }
     public static void Drag(UIElement tile,string[] files,Box from,bool placed){
         if(files==null||files.Length==0||Busy||Hidden||Closing||Dragging!=null)return;
-        var move=new IconDrag(files,from);
+        var move=new IconDrag(files,from,Window.GetWindow(tile) as Frame);
         if(!move.Alive)return;
         var data=move.Payload();
         // External export is explicit. A regular drag never carries CF_HDROP,
@@ -137,7 +188,7 @@ internal static partial class Desk {
                 NativeLayer.Arrange(LayerHandles().Concat(new[]{dock.Hwnd}));
             }
             DragDropEffects result;
-            using(var desktop=DesktopDrop.Open(move.DesktopMatch,move.AcceptDesktop)){
+            using(var desktop=DesktopDrop.Open(move.DesktopMatch,move.AcceptDesktop,move.SetModifiers)){
                 result=DragDrop.DoDragDrop(tile,data,effects);
             }
             pending=move.Finish(result,dock==null?null:dock.Pending);
@@ -167,26 +218,29 @@ internal static partial class Desk {
             return list.ToArray();
         }catch(Exception){return null;}
     }
-    internal static DragDropEffects DropEffect(IDataObject data,DragDropEffects allowed,Box target){
+    internal static DragDropEffects DropEffect(IDataObject data,DragDropEffects allowed,Box target,DragDropKeyStates keys=0){
         if(data==null||Closing||Hidden||(target!=null&&!Data.Boxes.Contains(target)))return DragDropEffects.None;
-        if(Dragging!=null)return Dragging.Match(data,allowed,target);
+        if(Dragging!=null){Dragging.SetModifiers(keys);return Dragging.Match(data,allowed,target);}
         try{
             if(data.GetDataPresent(IconDrag.Format,false)||!data.GetDataPresent(DataFormats.FileDrop,false))return DragDropEffects.None;
             return IconDrag.Allowed(allowed,target,false);
         }catch(Exception){return DragDropEffects.None;}
     }
-    internal static DragDropEffects AcceptDrop(IDataObject data,DragDropEffects allowed,Box target,string hit,bool after,Point? floating=null){
-        var effect=DropEffect(data,allowed,target);
+    internal static DragDropEffects AcceptDrop(IDataObject data,DragDropEffects allowed,Box target,string hit,bool after,Point? floating=null,Frame receiver=null,DragDropKeyStates keys=0){
+        var effect=DropEffect(data,allowed,target,keys);
         if(effect==DragDropEffects.None)return effect;
         if(Dragging!=null)Dragging.AcceptFrame(target,hit,after,floating);
         else{
             var items=ImportedFiles(data);
             if(!IconDrag.Destination(items,target))return DragDropEffects.None;
             var layout=Data;
+            var prepareSelection=receiver==null?null:receiver.TrackDropSelection(false);
             Post(()=>Guard(delegate{
                 if(Closing||layout!=Data||!IconDrag.Destination(items,target))return;
+                var selectDrop=prepareSelection==null?null:prepareSelection(target);
                 if(target==null&&floating.HasValue)PlaceOnDesktop(items,(int)floating.Value.X,(int)floating.Value.Y);
                 else DropAt(items,target,hit,after);
+                if(selectDrop!=null)selectDrop(items);
             }));
         }
         return effect;
@@ -194,6 +248,45 @@ internal static partial class Desk {
 }
 
 internal sealed partial class Frame {
+    // The drop event precedes OLE's final result. Keep the original selection
+    // until the deferred move commits, including when Esc cancels the drag.
+    internal Func<Box,Action<string[]>> TrackDropSelection(bool internalDrag){
+        int selection=selectionVersion,focus=focusVersion;
+        bool ownedFocus=internalDrag&&FileKeyFocus();
+        return delegate(Box target){
+            if(!Desk.LiveSourcesAllowed||Desk.Busy||selection!=selectionVersion||focus!=focusVersion||
+                (target!=null&&!target.Regular))return null;
+            var receiver=Desk.DropReceiver(target);
+            if(receiver==null||receiver.Folded)return null;
+            // Refresh can close a floating source column. Pass keyboard focus
+            // to a stable destination before that HWND disappears, and only
+            // if the source still owns it at the time of the deferred commit.
+            var active=this;
+            if(Placed&&ownedFocus&&FileKeyFocus()){
+                receiver.FocusFiles();
+                if(receiver.FileKeyFocus())active=receiver;
+            }
+            int currentFocus=active.focusVersion;
+            return delegate(string[] paths){
+                if(!Desk.LiveSourcesAllowed||selection!=selectionVersion||
+                    (active.IsVisible&&currentFocus!=active.focusVersion))return;
+                // Resolve the current destination by path after columns reflow.
+                var views=receiver.FileViews();
+                var first=paths[0];
+                var owner=views.FirstOrDefault(f=>f.visible.Any(p=>Desk.Eq(first,p)));
+                if(owner==null||owner.Folded||(!Desk.Testing&&!owner.IsVisible))return;
+                var keep=new HashSet<string>(paths,StringComparer.OrdinalIgnoreCase);
+                if(!keep.IsSubsetOf(views.SelectMany(f=>f.visible)))return;
+                if(!owner.Loose){
+                    int pageOfFirst=owner.visible.FindIndex(p=>Desk.Eq(first,p))/PageSize;
+                    if(pageOfFirst!=owner.page){owner.page=pageOfFirst;owner.Build();}
+                }
+                owner.ApplyFiles(keep,first,first,false);
+                owner.RevealIncoming(first);
+                if(ownedFocus&&active!=owner&&currentFocus==active.focusVersion&&active.FileKeyFocus())owner.FocusFiles();
+            };
+        };
+    }
     // A successful transfer must not leave the new item hidden by a previous
     // query. Preserve a compatible query and keep the editor open on a folded box.
     internal void PrepareIncoming(List<string> batch,string incoming){
@@ -271,7 +364,7 @@ internal sealed partial class Frame {
     }
     void Over(object sender,DragEventArgs e){
         e.Handled=true;
-        e.Effects=Desk.DropEffect(e.Data,e.AllowedEffects,Model);
+        e.Effects=Desk.DropEffect(e.Data,e.AllowedEffects,Model,e.KeyStates);
         bool active=e.Effects!=DragDropEffects.None;
         if(!Loose)HoverDrop(active&&Desk.Dragging!=null&&!Desk.Dragging.From(Model));
         DropFeedback(active);
@@ -290,8 +383,7 @@ internal sealed partial class Frame {
             var slot=HitSlot(e.GetPosition(this),out after);
             bool desktop=Placed||Loose&&slot==null&&DesktopStrip.Gaps(Desk.Data)>0;
             Point? floating=desktop?(Point?)PointToScreen(e.GetPosition(this)):null;
-            e.Effects=Desk.AcceptDrop(e.Data,e.AllowedEffects,Model,slot==null?null:(string)slot.Tag,after,floating);
-            if(e.Effects!=DragDropEffects.None){selected.Clear();PaintSelection();}
+            e.Effects=Desk.AcceptDrop(e.Data,e.AllowedEffects,Model,slot==null?null:(string)slot.Tag,after,floating,this,e.KeyStates);
         }finally{if(!Loose)HoverDrop(false);DropFeedback(false);MarkInsertion(null,false);}
     }
 }

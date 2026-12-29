@@ -177,16 +177,24 @@ internal static partial class Desk {
         dirty=true;
         if(!Testing&&!Closing){
             Soon();SyncAccent();
+            SyncBlankInput();
             if(Actions!=null&&Data.Dbl&&Data.DblScope==FramesOnly&&Actions.DoubleClickActive!=NeedsDesktopInput())SyncDoubleClick();
         }
     }
     public static void Snapshot(){
+        EndFileHistory();
+        SaveSnapshot();
+    }
+    static void SaveSnapshot(){
         if(Data==null)return;
+        FlushHistoryChanges();
         if(undo.Count>=18)undo.RemoveAt(0);
         undo.Add(Encode(Data));
     }
     public static void Undo(){
         if(!HasUndo)return;
+        EndFileHistory();
+        FlushHistoryChanges();
         using(var ms=new MemoryStream(undo.Last())){
             Layout d=Read(ms);undo.RemoveAt(undo.Count-1);Install(d);
         }
@@ -284,7 +292,7 @@ internal static partial class Desk {
         if(manual){
             if(!Ask("当前列表已排序。要切回自由排列并调整顺序吗？","调整排列方式","自由排列"))return;
             var ordered=target==null?Catalog.OrderedLoose():Catalog.Ordered(target,list);
-            Snapshot();
+            SnapshotIcons();
             // Keep filtered-out files at their original indices.
             var show=new HashSet<string>(ordered,Compare);
             int pos=0;
@@ -310,13 +318,14 @@ internal static partial class Desk {
             RefreshActivity();return;
         }
         if(target!=null&&target.Recent)return;
-        if(remember)Snapshot();
+        if(remember)SnapshotIcons(selected);
         DesktopStrip.Remember(Data);
         bool insertLeft=target==null&&at>=0;
         var to=target==null?Data.Loose:target.Items;
         string incoming=dropped&&target!=null?selected.FirstOrDefault(p=>!to.Contains(p,Compare)):null;
-        if(at>=0)at-=to.Take(at).Count(p=>selected.Contains(p,Compare));
-        foreach(var group in Data.Regular.Select(b=>b.Items).Concat(new[]{Data.Loose}))group.RemoveAll(p=>selected.Contains(p,Compare));
+        var batch=new HashSet<string>(selected,Compare);
+        if(at>=0)at-=to.Take(at).Count(batch.Contains);
+        foreach(var group in Data.Regular.Select(b=>b.Items).Concat(new[]{Data.Loose}))group.RemoveAll(batch.Contains);
         if(at<0||at>to.Count)at=to.Count;
         to.InsertRange(at,selected);
         int beforeSpots=Data.Spots.Count,beforeGaps=Data.LeftGaps.Count;
@@ -477,6 +486,7 @@ internal static partial class Desk {
     static void Maintain(object sender,EventArgs args){
         maintenance.Stop();due=DateTime.MaxValue;
         if(Closing)return;
+        Frame.CheckCutOwnership();
         if(sessionRetries!=0&&!sleeping){
             lockedSession=InitiallyLocked();
             if(!lockedSession)RefreshUsage();
@@ -607,6 +617,8 @@ internal static partial class Desk {
                 foreach(var e in signals)e.Dispose();
                 ComponentDispatcher.EnterThreadModal-=ModalInputChanged;
                 ComponentDispatcher.LeaveThreadModal-=ModalInputChanged;
+                EndPasteTargets();
+                Frame.ForgetCut();
                 if(Actions!=null)Actions.Dispose();
                 if(mapping!=null)mapping.Dispose();
                 if(tray!=null)tray.Dispose();

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Linq;
 using System.Windows;
@@ -37,8 +37,11 @@ internal sealed partial class Frame {
             var actions=MenuFor(null).Items.OfType<MenuItem>().SingleOrDefault(m=>m.Header as string=="新建与粘贴");
             if(Model.Regular||Model.Map){
                 check(actions!=null&&actions.IsEnabled&&actions.Items.OfType<MenuItem>().Select(m=>m.Header as string)
-                    .SequenceEqual(new[]{"新建文件夹…","新建文本文档…","粘贴…","粘贴为快捷方式…"}),
+                    .SequenceEqual(new[]{"新建文件夹","新建文本文档","粘贴…","粘贴为快捷方式…"}),
                     "file menu at destination "+(Model.Map?"mapped folder":"regular frame"));
+                check(actions.Items.OfType<MenuItem>().Select(m=>m.InputGestureText)
+                    .SequenceEqual(new[]{"Ctrl+Shift+N","Ctrl+Shift+T","Ctrl+V","Ctrl+Shift+V"}),
+                    "file menu exposes keyboard shortcuts next to actions");
                 if(Model.Map){
                     Model.Error="目录不可用";
                     check(!MenuFor(null).Items.OfType<MenuItem>().Single(m=>m.Header as string=="新建与粘贴").IsEnabled,

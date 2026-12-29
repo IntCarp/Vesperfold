@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
@@ -9,7 +9,7 @@ using System.Windows.Markup;
 internal static class MenuDesign {
     public static void Install(ResourceDictionary styles){
         double available=SystemParameters.WorkArea.Height;
-        int height=(int)Math.Min(542,available>0?Math.Max(112,available-38):542);
+        int height=(int)Math.Min(654,available>0?Math.Max(112,available-38):542);
         var xaml=Templates.Replace("@INK",Art.Ink).Replace("@MUTED",Art.Muted)
             .Replace("@MINT",Art.Mint).Replace("@SURFACE",Art.Surface)
             .Replace("@LINE",Art.Line).Replace("@HOVER",Art.Day?"#E5F4EE":"#30433F")
@@ -54,7 +54,7 @@ internal static class MenuDesign {
   <Setter Property='UseLayoutRounding' Value='True'/>
   <Setter Property='Template'><Setter.Value><ControlTemplate TargetType='ContextMenu'>
    <Border Background='@SURFACE' BorderBrush='@LINE' BorderThickness='1' CornerRadius='14'
-           MinWidth='204' MaxWidth='272' MaxHeight='@HEIGHT' Padding='6' Grid.IsSharedSizeScope='True'>
+           MinWidth='215' MaxWidth='276' MaxHeight='@HEIGHT' Padding='6' Grid.IsSharedSizeScope='True'>
     <DockPanel>
      <ContentPresenter DockPanel.Dock='Top' Content='{TemplateBinding Tag}'/>
      <ScrollViewer VerticalScrollBarVisibility='Auto' HorizontalScrollBarVisibility='Disabled' Focusable='False'>
@@ -76,10 +76,13 @@ internal static class MenuDesign {
       <Grid.ColumnDefinitions>
        <ColumnDefinition Width='Auto' SharedSizeGroup='MenuIcon'/>
        <ColumnDefinition Width='*'/>
-       <ColumnDefinition Width='19'/>
+       <ColumnDefinition Width='Auto' MinWidth='19'/>
       </Grid.ColumnDefinitions>
       <ContentPresenter Name='Symbol' ContentSource='Icon' VerticalAlignment='Center' Margin='0,0,10,0'/>
       <TextBlock Grid.Column='1' Text='{TemplateBinding Header}' VerticalAlignment='Center' Margin='0,4,8,4' TextTrimming='CharacterEllipsis'/>
+      <TextBlock Name='Shortcut' Grid.Column='2' Text='{TemplateBinding InputGestureText}'
+                 FontFamily='Segoe UI' FontSize='11.5' Foreground='@MUTED'
+                 VerticalAlignment='Center' HorizontalAlignment='Right'/>
       <Path Name='Arrow' Grid.Column='2' Data='M1,1 L5,5 L1,9' Stroke='@MUTED' StrokeThickness='1.4'
             StrokeStartLineCap='Round' StrokeEndLineCap='Round' StrokeLineJoin='Round'
             Visibility='Collapsed' VerticalAlignment='Center' HorizontalAlignment='Center'/>
@@ -102,8 +105,12 @@ internal static class MenuDesign {
    </Grid>
    <ControlTemplate.Triggers>
     <Trigger Property='Icon' Value='{x:Null}'><Setter TargetName='Symbol' Property='Visibility' Value='Collapsed'/></Trigger>
-    <Trigger Property='HasItems' Value='True'><Setter TargetName='Arrow' Property='Visibility' Value='Visible'/></Trigger>
+    <Trigger Property='HasItems' Value='True'>
+     <Setter TargetName='Arrow' Property='Visibility' Value='Visible'/>
+     <Setter TargetName='Shortcut' Property='Visibility' Value='Collapsed'/>
+    </Trigger>
     <Trigger Property='IsChecked' Value='True'>
+     <Setter TargetName='Shortcut' Property='Visibility' Value='Collapsed'/>
      <Setter TargetName='Mark' Property='Visibility' Value='Visible'/>
      <Setter Property='Foreground' Value='@MINT'/>
     </Trigger>

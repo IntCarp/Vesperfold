@@ -24,16 +24,19 @@ internal sealed partial class DesktopDrop : IDisposable
 {
     readonly Func<IDataObject,DragDropEffects,DragDropEffects> match;
     readonly Action<int,int> dropped;
+    readonly Action<DragDropKeyStates> modifiers;
+    const DragDropKeyStates modifierMask=DragDropKeyStates.ControlKey|DragDropKeyStates.ShiftKey;
     readonly List<Surface> surfaces=new List<Surface>();
     readonly HashSet<IntPtr> handles=new HashSet<IntPtr>();
     readonly IntPtr host;
     bool disposed,accepted;
 
-    DesktopDrop(IntPtr host,Func<IDataObject,DragDropEffects,DragDropEffects> match,Action<int,int> dropped)
+    DesktopDrop(IntPtr host,Func<IDataObject,DragDropEffects,DragDropEffects> match,Action<int,int> dropped,Action<DragDropKeyStates> modifiers)
     {
         this.host=host;
         this.match=match;
         this.dropped=dropped;
+        this.modifiers=modifiers;
     }
 
     static bool Allowed
@@ -41,7 +44,8 @@ internal sealed partial class DesktopDrop : IDisposable
         get { return !Desk.Testing && Desk.LiveSourcesAllowed && Desk.Data!=null && Desk.Data.Managed; }
     }
 
-    internal static DesktopDrop Open(Func<IDataObject,DragDropEffects,DragDropEffects> match,Action<int,int> dropped)
+    internal static DesktopDrop Open(Func<IDataObject,DragDropEffects,DragDropEffects> match,Action<int,int> dropped,
+        Action<DragDropKeyStates> modifiers=null)
     {
         if (match==null || dropped==null || !Allowed || NativeLayer.DropActive) return null;
         DesktopDrop session=null;
@@ -49,7 +53,7 @@ internal sealed partial class DesktopDrop : IDisposable
         {
             IntPtr host=NativeLayer.DropHost();
             if (host==IntPtr.Zero || Forms.Application.OleRequired()!=System.Threading.ApartmentState.STA) return null;
-            session=new DesktopDrop(host,match,dropped);
+            session=new DesktopDrop(host,match,dropped,modifiers);
             NativeLayer.DropActive=true;
             foreach (var monitor in Forms.Screen.AllScreens)
             {
@@ -90,20 +94,21 @@ internal sealed partial class DesktopDrop : IDisposable
 
     // A simulation never acquires an HWND, registers OLE or participates in a
     // live drag. It exercises the same boundaries and one-shot callback.
-    internal static DesktopDrop Preview(Rectangle workArea,Func<IDataObject,DragDropEffects,DragDropEffects> match,Action<int,int> dropped)
+    internal static DesktopDrop Preview(Rectangle workArea,Func<IDataObject,DragDropEffects,DragDropEffects> match,Action<int,int> dropped,
+        Action<DragDropKeyStates> modifiers=null)
     {
-        var preview=new DesktopDrop(IntPtr.Zero,match,dropped);
+        var preview=new DesktopDrop(IntPtr.Zero,match,dropped,modifiers);
         preview.surfaces.Add(new Surface(preview,workArea));
         return preview;
     }
 
-    internal DragDropEffects Probe(IDataObject data,DragDropEffects allowed,int x,int y,bool drop)
+    internal DragDropEffects Probe(IDataObject data,DragDropEffects allowed,int x,int y,bool drop,DragDropKeyStates keys=DragDropKeyStates.None)
     {
         if (host!=IntPtr.Zero || disposed) return DragDropEffects.None;
-        return Pick(surfaces[0],data,allowed,new PointL(x,y),drop);
+        return Pick(surfaces[0],data,allowed,new PointL(x,y),drop,keys);
     }
 
-    DragDropEffects Pick(Surface surface,IDataObject data,DragDropEffects allowed,PointL point,bool drop)
+    DragDropEffects Pick(Surface surface,IDataObject data,DragDropEffects allowed,PointL point,bool drop,DragDropKeyStates keys)
     {
         const DragDropEffects safe=DragDropEffects.Move | DragDropEffects.Link | DragDropEffects.Copy;
         var area=surface.Area;
@@ -111,6 +116,8 @@ internal sealed partial class DesktopDrop : IDisposable
         try
         {
             if (host!=IntPtr.Zero && !Allowed) return DragDropEffects.None;
+            if (modifiers!=null) modifiers(keys&modifierMask);
+            if (disposed || accepted) return DragDropEffects.None;
             var effect=match(data,allowed&safe)&allowed&safe;
             // Internal moves only change the layout. Explicit exports never
             // include Move in allowed, so they cannot signal file deletion.
@@ -138,7 +145,9 @@ internal sealed partial class DesktopDrop : IDisposable
         readonly DesktopDrop owner;
         internal readonly Rectangle Area;
         bool registered;
-        int hover;
+        int hover,offered;
+        IDataObject entered;
+        DragDropKeyStates lastKeys;
 
         internal Surface(DesktopDrop owner,Rectangle area) { this.owner=owner; Area=area; }
 
@@ -154,6 +163,7 @@ internal sealed partial class DesktopDrop : IDisposable
 
         internal void Close()
         {
+            DragLeave();
             if (Handle==IntPtr.Zero) return;
             NativeLayer.HideDrop(Handle);
             try { if (registered) RevokeDragDrop(Handle); }
@@ -163,34 +173,58 @@ internal sealed partial class DesktopDrop : IDisposable
             catch (Exception) { }
         }
 
-        int Read(ComData data,PointL point,int allowed,bool drop)
+        int Read(ComData data,int keys,PointL point,int allowed,bool drop)
         {
             if (data==null) return 0;
             try
             {
                 var source=data as IDataObject ?? new DataObject((object)data);
-                return (int)owner.Pick(this,source,(DragDropEffects)allowed,point,drop);
+                var state=(DragDropKeyStates)keys&modifierMask;
+                if (!drop && owner.modifiers!=null) { entered=source; lastKeys=state; }
+                return (int)owner.Pick(this,source,(DragDropEffects)allowed,point,drop,state);
             }
             catch (Exception) { return 0; }
         }
 
+        // DragOver supplies no IDataObject. Retain it only until Leave or
+        // Drop and recheck the private token only when Ctrl/Shift changes.
+        void UpdateHover(int keys,PointL point)
+        {
+            var state=(DragDropKeyStates)keys&modifierMask;
+            if (entered==null || lastKeys==state) return;
+            lastKeys=state;
+            hover=(int)owner.Pick(this,entered,(DragDropEffects)offered,point,false,state);
+        }
         public int DragEnter(ComData data,int keys,PointL point,ref int effect)
         {
-            hover=effect=Read(data,point,effect,false);
+            DragLeave();
+            if (owner.disposed || owner.accepted || !Area.Contains(point) || (owner.host!=IntPtr.Zero && !Allowed))
+            {
+                effect=0;
+                return 0;
+            }
+            offered=effect;
+            hover=effect=Read(data,keys,point,effect,false);
             return 0;
         }
         public int DragOver(int keys,PointL point,ref int effect)
         {
-            effect=owner.disposed || owner.accepted || !Area.Contains(point) ||
-                (owner.host!=IntPtr.Zero && !Allowed) ? 0 : hover&effect;
+            if (owner.disposed || owner.accepted || !Area.Contains(point) ||
+                (owner.host!=IntPtr.Zero && !Allowed)) effect=0;
+            else { UpdateHover(keys,point); effect=hover&effect; }
             return 0;
         }
-        public int DragLeave() { hover=0; return 0; }
+        public int DragLeave() { entered=null; hover=offered=0; return 0; }
         public int Drop(ComData data,int keys,PointL point,ref int effect)
         {
+            // The user can release a modifier between the last Over and
+            // Drop. Recheck a previously forbidden operation against the
+            // original token first, then always validate the final payload.
+            if (hover==0) UpdateHover(keys,point);
             int prior=hover;
-            hover=0;
-            effect=prior==0 ? 0 : Read(data,point,effect,true);
+            int allowed=effect&offered;
+            DragLeave();
+            effect=prior==0 ? 0 : Read(data,keys,point,allowed,true);
             return 0;
         }
     }

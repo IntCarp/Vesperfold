@@ -22,6 +22,12 @@ try{
         # 非输入桌面不能拿到全局前台。仅在私有窗口中以本线程的活动窗口替代这项判断。
         'FileSelection.cs'=@('Desk.Testing||!IsVisible||!Desk.LiveSourcesAllowed','(Desk.Testing&&!IsolatedFileAllowed)||!IsVisible||!Desk.LiveSourcesAllowed')
         'FileKeys.cs'=@('FileForeground()==Hwnd','IsolatedFileAllowed&&SceneHost.ActiveLocal(Hwnd)')
+        'InlineRename.cs'=@('if(!Desk.Testing){ActivateForInput();','if(IsolatedFileAllowed){ActivateForInput();')
+        # 在专用场景中恢复刷新后的窗口显示，并把映射结果放到调度队列末尾，模拟实际异步读取。
+        'Desk.cs'=@('if(Hidden||Testing)return;','if(Testing){ShowHistoryFrames();return;}if(Hidden)return;')
+        'Catalog.cs'=@('if(Testing){try{finish(Listing(source),"");','if(Testing&&historyScene&&source==Dirs[0]){Post(()=>finish(Listing(source),""));return;}if(Testing){try{finish(Listing(source),"");')
+        # 只有私有非输入桌面才允许测试程序实际创建框选矩形窗口。
+        'FileBand.cs'=@('if(final||Desk.Testing)','if(final||Desk.Testing&&!IsolatedOle.Safe())')
     }
     foreach($file in $overrides.Keys){
         $i=[Array]::IndexOf($src,$file)

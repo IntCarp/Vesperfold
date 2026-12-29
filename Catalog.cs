@@ -9,6 +9,9 @@ using System.Threading;
 using Forms=System.Windows.Forms;
 
 internal static class Catalog {
+    [System.Runtime.InteropServices.DllImport("shlwapi.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode,ExactSpelling=true)]
+    static extern int StrCmpLogicalW(string a,string b);
+    static readonly IComparer<string> WindowsNames=Comparer<string>.Create(StrCmpLogicalW);
     public static readonly string[] Categories={"文件夹","应用","游戏","文档","图片","影音","压缩包","网页","其他"};
     public static readonly int[] Symbols={3,6,1,9,10,2,11,4,6};
     public static readonly string[] SortNames={"自由排列","名称","文件类型","修改时间","大小"};
@@ -76,8 +79,8 @@ internal static class Catalog {
         if(b==null)return items.ToList();
         if(!String.IsNullOrEmpty(b.Filter))items=items.Where(p=>Classify(p)==b.Filter);
         switch(b.Sort){
-            case 1:items=items.OrderBy(Desk.Label,StringComparer.CurrentCultureIgnoreCase);break;
-            case 2:items=items.OrderBy(Classify).ThenBy(p=>Path.GetExtension(p)).ThenBy(Desk.Label);break;
+            case 1:items=items.OrderBy(Desk.Display,WindowsNames).ThenBy(Desk.Label,WindowsNames);break;
+            case 2:items=items.OrderBy(Classify).ThenBy(p=>Path.GetExtension(p)).ThenBy(Desk.Display,WindowsNames);break;
             case 3:items=items.OrderBy(p=>Time(b,p));break;
             case 4:items=items.OrderBy(Bytes);break;
         }
@@ -169,6 +172,7 @@ internal static partial class Desk {
         });
     }
     public static void AfterFile(){
+        FlushHistoryChanges();
         Reconcile();Refresh(true);foreach(var box in Data.Boxes.Where(q=>q.Map)){
             if(Testing||LiveSourceVisible(box))Reload(box);
             else box.Reload=DateTime.Now;
@@ -207,13 +211,36 @@ internal static partial class Desk {
     }
     public static void Renamed(string before,string after){
         if(String.IsNullOrEmpty(before)||before==after)return;
+        Frame.CutPathChanged(before);
         Rewrite(Data,before,after);
-        // Undo is for layout only. It should keep referring to the renamed file.
-        for(int i=0;i<undo.Count;i++)using(var ms=new MemoryStream(undo[i])){
-            Layout previous=Read(ms);
-            if(Rewrite(previous,before,after))undo[i]=Encode(previous);
+        if(after==null||!Eq(Path.GetDirectoryName(before),Path.GetDirectoryName(after)))
+            EndFileHistory();
+        if(undo.Count>0||future.Count>0){
+            // Batch rename notifications. A large paste or delete must not
+            // deserialize every layout snapshot once per selected item.
+            historyChanges.Add(new KeyValuePair<string,string>(before,after));
+            if(historyChanges.Count==1&&!Testing)Post(FlushHistoryChanges);
         }
         Activity.Renamed(before,after);Catalog.Reset();Changed();
+    }
+    static readonly List<KeyValuePair<string,string>> historyChanges=new List<KeyValuePair<string,string>>();
+    static byte[] UpdateImage(byte[] bytes){
+        using(var ms=new MemoryStream(bytes)){
+            var previous=Read(ms);
+            bool changed=false;
+            foreach(var move in historyChanges)changed|=Rewrite(previous,move.Key,move.Value);
+            return changed?Encode(previous):bytes;
+        }
+    }
+    static void FlushHistoryChanges(){
+        if(historyChanges.Count==0)return;
+        for(int i=0;i<undo.Count;i++){
+            var old=undo[i];
+            undo[i]=UpdateImage(old);
+            if(old!=undo[i])ReplacedImage(old,undo[i]);
+        }
+        foreach(var action in future)if(action.Image!=null)action.Image=UpdateImage(action.Image);
+        historyChanges.Clear();
     }
     public static string ChoosePath(){
         using(var picker=new Forms.FolderBrowserDialog{Description="选择需要显示在桌面上的本地文件夹",ShowNewFolderButton=true}){
